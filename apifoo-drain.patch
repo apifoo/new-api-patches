@@ -1,0 +1,438 @@
+From 084719e8acfc28b51ebd1ca32dd8c4666fe1df28 Mon Sep 17 00:00:00 2001
+From: apifoo <ops@api.foo>
+Date: Tue, 1 Dec 2026 19:50:14 +0800
+Subject: [PATCH] =?UTF-8?q?apifoo-drain:=20=E5=AE=A2=E6=88=B7=E6=96=AD?=
+ =?UTF-8?q?=E5=BC=80=E5=90=8E=E8=AF=BB=E5=AE=8C=E4=B8=8A=E6=B8=B8=E5=86=8D?=
+ =?UTF-8?q?=E6=8C=89=E7=9C=9F=E5=AE=9E=E7=94=A8=E9=87=8F=E8=AE=A1=E8=B4=B9?=
+ =?UTF-8?q?=EF=BC=88=E5=BC=80=E5=85=B3=20APIFOO=5FDRAIN=5FON=5FCLIENT=5FGO?=
+ =?UTF-8?q?NE=EF=BC=8C=E5=90=8D=E5=8D=95=20APIFOO=5FDRAIN=5FHOSTS=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ relay/helper/stream_scanner.go            | 149 ++++++++++++++-
+ relay/helper/stream_scanner_drain_test.go | 217 ++++++++++++++++++++++
+ 2 files changed, 356 insertions(+), 10 deletions(-)
+ create mode 100644 relay/helper/stream_scanner_drain_test.go
+
+diff --git a/relay/helper/stream_scanner.go b/relay/helper/stream_scanner.go
+index 61ef672e0..63242585b 100644
+--- a/relay/helper/stream_scanner.go
++++ b/relay/helper/stream_scanner.go
+@@ -7,8 +7,10 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"os"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/QuantumNous/new-api/common"
+@@ -132,6 +134,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 	// 无条件新建 StreamStatus
+ 	info.StreamStatus = relaycommon.NewStreamStatus()
+ 
++	// [apifoo-drain] 客户真实连接的 context。开关打开时，下游各处写入看到的是
++	// 不会被取消的 context，客户断开由本函数自己盯，断开后继续读完上游拿用量计费。
++	clientCtx := c.Request.Context()
++
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 
+ 	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
+@@ -193,6 +199,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 	copyCodexSSEHeaders(c, resp)
+ 	SetEventStreamHeaders(c)
+ 
++	var dw *drainWriter
++	if drainEnabledFor(resp) {
++		dw = &drainWriter{ResponseWriter: c.Writer}
++		c.Writer = dw
++		c.Request = c.Request.WithContext(context.WithoutCancel(clientCtx))
++	}
++
+ 	ctx = context.WithValue(ctx, "stop_chan", stopChan)
+ 
+ 	// Handle ping data sending with improved error handling
+@@ -233,7 +246,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 					return
+ 				case <-stopChan:
+ 					return
+-				case <-c.Request.Context().Done():
++				case <-clientCtx.Done():
+ 					// 监听客户端断开连接
+ 					return
+ 				case <-pingTimeout.C:
+@@ -339,15 +352,42 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 	})
+ 
+ 	// 主循环等待完成或超时
+-	select {
+-	case <-ticker.C:
+-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
+-	case <-stopChan:
+-		// EndReason already set by the goroutine that triggered stopChan
+-	case <-c.Request.Context().Done():
+-		// 客户端断开：立即 cleanup 关闭上游 resp.Body，解除 scanner 阻塞并让上游停止生成，
+-		// 避免为已放弃的请求继续消费上游 token。
+-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
++	clientDone := clientCtx.Done()
++	var drainTimer *time.Timer
++	var drainDeadline <-chan time.Time
++wait:
++	for {
++		select {
++		case <-ticker.C:
++			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
++			break wait
++		case <-stopChan:
++			// EndReason already set by the goroutine that triggered stopChan
++			break wait
++		case <-drainDeadline:
++			// [apifoo-drain] 客户断开后最多再读 maxDrainDuration
++			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, clientCtx.Err())
++			break wait
++		case <-clientDone:
++			if dw == nil {
++				// 客户端断开：立即 cleanup 关闭上游 resp.Body，解除 scanner 阻塞并让上游停止生成，
++				// 避免为已放弃的请求继续消费上游 token。
++				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, clientCtx.Err())
++				break wait
++			}
++			// [apifoo-drain] 上游是中转站时不会因为我们断开就少收钱：继续读完拿用量，照常计费
++			dw.markGone()
++			clientDone = nil
++			drainTimer = time.NewTimer(maxDrainDuration)
++			drainDeadline = drainTimer.C
++			logger.LogInfo(c, "client gone, draining upstream stream for billing")
++		}
++	}
++	if drainTimer != nil {
++		drainTimer.Stop()
++	}
++	if dw != nil && dw.isGone() {
++		logger.LogInfo(c, common.LogText("client gone, upstream drained: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
+ 	}
+ 
+ 	cleanup()
+@@ -366,3 +406,92 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 		logger.LogError(c, common.LogText("stream ended: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
+ 	}
+ }
++
++// ---- [apifoo-drain] 客户断开后读完上游再计费（api.foo 自用补丁，开关 APIFOO_DRAIN_ON_CLIENT_GONE=true）----
++
++var maxDrainDuration = 30 * time.Minute
++
++var drainOnClientGone = os.Getenv("APIFOO_DRAIN_ON_CLIENT_GONE") == "true"
++
++// drainHosts 只对这些上游生效（逗号分隔，按域名后缀匹配，如 "relay-a.example,relay-b.example"）。
++// 空 = 所有上游。官方直连（断开即停止生成、只收已生成部分）不要放进来，否则会为客户不要的回答付全款。
++var drainHosts = parseDrainHosts(os.Getenv("APIFOO_DRAIN_HOSTS"))
++
++func parseDrainHosts(v string) []string {
++	var out []string
++	for _, h := range strings.Split(v, ",") {
++		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
++			out = append(out, h)
++		}
++	}
++	return out
++}
++
++func drainEnabledFor(resp *http.Response) bool {
++	if !drainOnClientGone {
++		return false
++	}
++	if len(drainHosts) == 0 {
++		return true
++	}
++	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
++		return false
++	}
++	host := strings.ToLower(resp.Request.URL.Hostname())
++	for _, h := range drainHosts {
++		if host == h || strings.HasSuffix(host, "."+h) {
++			return true
++		}
++	}
++	return false
++}
++
++// drainWriter 在客户断开（或写客户失败）后吞掉所有写入并报成功，
++// 让各协议的流式回调照常往下解析，直到拿到上游最后的用量。
++type drainWriter struct {
++	gin.ResponseWriter
++	gone atomic.Bool
++}
++
++func (w *drainWriter) markGone()    { w.gone.Store(true) }
++func (w *drainWriter) isGone() bool { return w.gone.Load() }
++
++func (w *drainWriter) Write(p []byte) (int, error) {
++	if w.gone.Load() {
++		return len(p), nil
++	}
++	if _, err := w.ResponseWriter.Write(p); err != nil {
++		w.gone.Store(true)
++	}
++	return len(p), nil
++}
++
++func (w *drainWriter) WriteString(s string) (int, error) {
++	if w.gone.Load() {
++		return len(s), nil
++	}
++	if _, err := w.ResponseWriter.WriteString(s); err != nil {
++		w.gone.Store(true)
++	}
++	return len(s), nil
++}
++
++func (w *drainWriter) Flush() {
++	if w.gone.Load() {
++		return
++	}
++	w.ResponseWriter.Flush()
++}
++
++// FlushError 供 FlushWriter 查写入错误：断开后一律报成功，底层出错则转入吞写模式。
++func (w *drainWriter) FlushError() error {
++	if w.gone.Load() {
++		return nil
++	}
++	if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil {
++		w.gone.Store(true)
++	}
++	return nil
++}
++
++func (w *drainWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+diff --git a/relay/helper/stream_scanner_drain_test.go b/relay/helper/stream_scanner_drain_test.go
+new file mode 100644
+index 000000000..f67e9966d
+--- /dev/null
++++ b/relay/helper/stream_scanner_drain_test.go
+@@ -0,0 +1,217 @@
++package helper
++
++// [apifoo-drain] 客户断开后读完上游再计费的测试
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"testing"
++	"time"
++
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func withDrain(t *testing.T, on bool) {
++	old := drainOnClientGone
++	drainOnClientGone = on
++	t.Cleanup(func() { drainOnClientGone = old })
++}
++
++type drainTestRun struct {
++	mu     sync.Mutex
++	seen   []string
++	errs   []error
++	first  chan struct{}
++	done   chan struct{}
++	pw     *io.PipeWriter
++	info   *relaycommon.RelayInfo
++	cancel context.CancelFunc
++}
++
++func startDrainRun(t *testing.T, w gin.ResponseWriter, recorder *httptest.ResponseRecorder) *drainTestRun {
++	ctx, cancel := context.WithCancel(context.Background())
++	pr, pw := io.Pipe()
++	t.Cleanup(func() { cancel(); _ = pr.Close(); _ = pw.Close() })
++	c, _ := gin.CreateTestContext(recorder)
++	if w != nil {
++		c.Writer = w
++	}
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
++	r := &drainTestRun{first: make(chan struct{}), done: make(chan struct{}), pw: pw, cancel: cancel,
++		info: &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}}
++	go func() {
++		StreamScannerHandler(c, &http.Response{Body: pr}, r.info, func(data string, sr *StreamResult) {
++			err := StringData(c, data)
++			r.mu.Lock()
++			r.seen = append(r.seen, data)
++			r.errs = append(r.errs, err)
++			r.mu.Unlock()
++			if data == "first" {
++				close(r.first)
++			}
++			if err != nil {
++				sr.Stop(err)
++			}
++		})
++		close(r.done)
++	}()
++	return r
++}
++
++func (r *drainTestRun) send(t *testing.T, s string) {
++	_, err := fmt.Fprint(r.pw, s)
++	require.NoError(t, err, "upstream must still be readable: %q", s)
++}
++
++func (r *drainTestRun) waitFirst(t *testing.T) {
++	select {
++	case <-r.first:
++	case <-time.After(2 * time.Second):
++		t.Fatal("timed out waiting for first chunk")
++	}
++}
++
++func (r *drainTestRun) waitDone(t *testing.T) {
++	select {
++	case <-r.done:
++	case <-time.After(3 * time.Second):
++		t.Fatal("handler did not return")
++	}
++}
++
++func TestDrain_ClientCancelKeepsReadingUntilDone(t *testing.T) {
++	withDrain(t, true)
++	recorder := httptest.NewRecorder()
++	r := startDrainRun(t, nil, recorder)
++	r.send(t, "data: first\n")
++	r.waitFirst(t)
++	r.cancel() // 客户断开
++	time.Sleep(100 * time.Millisecond)
++	select {
++	case <-r.done:
++		t.Fatal("handler returned right after client disconnect; should keep draining")
++	default:
++	}
++	r.send(t, "data: second\n")
++	r.send(t, "data: usage\n")
++	r.send(t, "data: [DONE]\n")
++	r.waitDone(t)
++
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	assert.Equal(t, []string{"first", "second", "usage"}, r.seen, "all upstream chunks must be parsed after disconnect")
++	for i, err := range r.errs {
++		assert.NoError(t, err, "write %d must report success after disconnect", i)
++	}
++	assert.Equal(t, relaycommon.StreamEndReasonDone, r.info.StreamStatus.EndReason)
++	body := recorder.Body.String()
++	assert.Contains(t, body, "first")
++	assert.NotContains(t, body, "second", "nothing is written to a gone client")
++}
++
++func TestDrain_EOFAfterDisconnect(t *testing.T) {
++	withDrain(t, true)
++	r := startDrainRun(t, nil, httptest.NewRecorder())
++	r.send(t, "data: first\n")
++	r.waitFirst(t)
++	r.cancel()
++	r.send(t, "data: tail\n")
++	_ = r.pw.Close()
++	r.waitDone(t)
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	assert.Equal(t, []string{"first", "tail"}, r.seen)
++	assert.Equal(t, relaycommon.StreamEndReasonEOF, r.info.StreamStatus.EndReason)
++}
++
++// 客户连接坏了但服务器还没察觉（写失败先到）：也要继续读
++type failingWriter struct {
++	gin.ResponseWriter
++	fail bool
++}
++
++func (w *failingWriter) Write(p []byte) (int, error) {
++	if w.fail {
++		return 0, errors.New("broken pipe")
++	}
++	return w.ResponseWriter.Write(p)
++}
++func (w *failingWriter) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
++
++func TestDrain_WriteFailureKeepsReading(t *testing.T) {
++	withDrain(t, true)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	fw := &failingWriter{ResponseWriter: c.Writer}
++	r := startDrainRun(t, fw, recorder)
++	r.send(t, "data: first\n")
++	r.waitFirst(t)
++	fw.fail = true
++	r.send(t, "data: second\n")
++	r.send(t, "data: usage\n")
++	r.send(t, "data: [DONE]\n")
++	r.waitDone(t)
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	assert.Equal(t, []string{"first", "second", "usage"}, r.seen)
++	for _, err := range r.errs {
++		assert.NoError(t, err)
++	}
++	assert.Equal(t, relaycommon.StreamEndReasonDone, r.info.StreamStatus.EndReason)
++}
++
++func TestDrain_DeadlineStopsDraining(t *testing.T) {
++	withDrain(t, true)
++	old := maxDrainDuration
++	maxDrainDuration = 200 * time.Millisecond
++	t.Cleanup(func() { maxDrainDuration = old })
++	r := startDrainRun(t, nil, httptest.NewRecorder())
++	r.send(t, "data: first\n")
++	r.waitFirst(t)
++	r.cancel()
++	r.waitDone(t) // 上游再不发东西，到点就停
++	assert.Equal(t, relaycommon.StreamEndReasonClientGone, r.info.StreamStatus.EndReason)
++}
++
++func TestDrain_NoDisconnectUnchanged(t *testing.T) {
++	withDrain(t, true)
++	recorder := httptest.NewRecorder()
++	r := startDrainRun(t, nil, recorder)
++	r.send(t, "data: first\n")
++	r.send(t, "data: second\n")
++	r.send(t, "data: [DONE]\n")
++	r.waitDone(t)
++	body := recorder.Body.String()
++	assert.Contains(t, body, "first")
++	assert.Contains(t, body, "second")
++	assert.Equal(t, relaycommon.StreamEndReasonDone, r.info.StreamStatus.EndReason)
++}
++
++func TestDrain_HostAllowlist(t *testing.T) {
++	withDrain(t, true)
++	old := drainHosts
++	t.Cleanup(func() { drainHosts = old })
++	mk := func(u string) *http.Response {
++		req := httptest.NewRequest(http.MethodPost, u, nil)
++		return &http.Response{Request: req}
++	}
++	drainHosts = parseDrainHosts(" relay-a.example , relay-b.example")
++	assert.True(t, drainEnabledFor(mk("https://relay-a.example/v1/responses")))
++	assert.True(t, drainEnabledFor(mk("https://dc.relay-a.example/v1/responses")))
++	assert.True(t, drainEnabledFor(mk("https://RELAY-B.EXAMPLE/v1/chat/completions")))
++	assert.False(t, drainEnabledFor(mk("https://api.openai.com/v1/responses")))
++	assert.False(t, drainEnabledFor(mk("https://notrelay-a.example/v1/responses")))
++	assert.False(t, drainEnabledFor(&http.Response{}))
++	drainHosts = nil
++	assert.True(t, drainEnabledFor(&http.Response{}), "empty allowlist = all upstreams")
++	drainOnClientGone = false
++	assert.False(t, drainEnabledFor(mk("https://relay-a.example/v1/responses")), "master switch off")
++}
+-- 
+2.53.0
+
