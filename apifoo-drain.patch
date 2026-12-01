@@ -1,4 +1,4 @@
-From 084719e8acfc28b51ebd1ca32dd8c4666fe1df28 Mon Sep 17 00:00:00 2001
+From 73c77151ae70ac20d679c50b1377ad7f493a5a45 Mon Sep 17 00:00:00 2001
 From: apifoo <ops@api.foo>
 Date: Tue, 1 Dec 2026 19:50:14 +0800
 Subject: [PATCH] =?UTF-8?q?apifoo-drain:=20=E5=AE=A2=E6=88=B7=E6=96=AD?=
@@ -10,14 +10,15 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
+12-02 修：写客户失败转入续读时也受 30 分钟上限；续读日志挪到协程全部退出后（消除竞态）；同一请求重试再进来时用第一次记下的客户连接认断开、沿用已断开的写入器。
 ---
- relay/helper/stream_scanner.go            | 149 ++++++++++++++-
- relay/helper/stream_scanner_drain_test.go | 217 ++++++++++++++++++++++
- 2 files changed, 356 insertions(+), 10 deletions(-)
+ relay/helper/stream_scanner.go            | 180 ++++++++++-
+ relay/helper/stream_scanner_drain_test.go | 345 ++++++++++++++++++++++
+ 2 files changed, 515 insertions(+), 10 deletions(-)
  create mode 100644 relay/helper/stream_scanner_drain_test.go
 
 diff --git a/relay/helper/stream_scanner.go b/relay/helper/stream_scanner.go
-index 61ef672e0..63242585b 100644
+index 61ef672e0..f02370467 100644
 --- a/relay/helper/stream_scanner.go
 +++ b/relay/helper/stream_scanner.go
 @@ -7,8 +7,10 @@ import (
@@ -31,32 +32,42 @@ index 61ef672e0..63242585b 100644
  	"time"
  
  	"github.com/QuantumNous/new-api/common"
-@@ -132,6 +134,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -132,6 +134,16 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  	// 无条件新建 StreamStatus
  	info.StreamStatus = relaycommon.NewStreamStatus()
  
 +	// [apifoo-drain] 客户真实连接的 context。开关打开时，下游各处写入看到的是
 +	// 不会被取消的 context，客户断开由本函数自己盯，断开后继续读完上游拿用量计费。
 +	clientCtx := c.Request.Context()
++	if v, ok := c.Get(drainClientCtxKey); ok {
++		// 同一请求再次进来（失败重试换渠道）：c.Request 已是不会取消的 context，要用第一次记下的真实连接
++		if cc, ok := v.(context.Context); ok {
++			clientCtx = cc
++		}
++	}
 +
  	ctx, cancel := context.WithCancel(context.Background())
  
  	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
-@@ -193,6 +199,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -193,6 +205,17 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  	copyCodexSSEHeaders(c, resp)
  	SetEventStreamHeaders(c)
  
 +	var dw *drainWriter
-+	if drainEnabledFor(resp) {
-+		dw = &drainWriter{ResponseWriter: c.Writer}
++	if existing, ok := c.Writer.(*drainWriter); ok {
++		// 同一请求再次进来：沿用第一次的 drainWriter（客户已走则 goneCh 已关，马上开始续读计时）
++		dw = existing
++	} else if drainEnabledFor(resp) {
++		dw = newDrainWriter(c.Writer)
 +		c.Writer = dw
++		c.Set(drainClientCtxKey, clientCtx)
 +		c.Request = c.Request.WithContext(context.WithoutCancel(clientCtx))
 +	}
 +
  	ctx = context.WithValue(ctx, "stop_chan", stopChan)
  
  	// Handle ping data sending with improved error handling
-@@ -233,7 +246,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -233,7 +256,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  					return
  				case <-stopChan:
  					return
@@ -65,7 +76,7 @@ index 61ef672e0..63242585b 100644
  					// 监听客户端断开连接
  					return
  				case <-pingTimeout.C:
-@@ -339,15 +352,42 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -339,18 +362,54 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  	})
  
  	// 主循环等待完成或超时
@@ -81,6 +92,12 @@ index 61ef672e0..63242585b 100644
 +	clientDone := clientCtx.Done()
 +	var drainTimer *time.Timer
 +	var drainDeadline <-chan time.Time
++	// [apifoo-drain] 转入续读的信号：客户断开，或写客户失败（客户没断开、只是收得太慢被写超时掐掉）都算，
++	// 两种情况都从这一刻起最多再读 maxDrainDuration。
++	var drainStart <-chan struct{}
++	if dw != nil {
++		drainStart = dw.goneCh
++	}
 +wait:
 +	for {
 +		select {
@@ -104,6 +121,8 @@ index 61ef672e0..63242585b 100644
 +			// [apifoo-drain] 上游是中转站时不会因为我们断开就少收钱：继续读完拿用量，照常计费
 +			dw.markGone()
 +			clientDone = nil
++		case <-drainStart:
++			drainStart = nil
 +			drainTimer = time.NewTimer(maxDrainDuration)
 +			drainDeadline = drainTimer.C
 +			logger.LogInfo(c, "client gone, draining upstream stream for billing")
@@ -111,13 +130,17 @@ index 61ef672e0..63242585b 100644
 +	}
 +	if drainTimer != nil {
 +		drainTimer.Stop()
-+	}
-+	if dw != nil && dw.isGone() {
-+		logger.LogInfo(c, common.LogText("client gone, upstream drained: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
  	}
  
  	cleanup()
-@@ -366,3 +406,92 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
++	// [apifoo-drain] 放在 cleanup（等所有协程退出）之后再读 ReceivedResponseCount，避免和扫描协程竞争
++	if dw != nil && dw.isGone() {
++		logger.LogInfo(c, common.LogText("client gone, upstream drained: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
++	}
+ 	// All stream goroutines have joined. Done from a successfully delivered
+ 	// protocol completion can now correct a cancellation that won while its
+ 	// callback was still running. Bare EOF and failed writes never qualify.
+@@ -366,3 +425,104 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  		logger.LogError(c, common.LogText("stream ended: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
  	}
  }
@@ -125,6 +148,9 @@ index 61ef672e0..63242585b 100644
 +// ---- [apifoo-drain] 客户断开后读完上游再计费（api.foo 自用补丁，开关 APIFOO_DRAIN_ON_CLIENT_GONE=true）----
 +
 +var maxDrainDuration = 30 * time.Minute
++
++// drainClientCtxKey 在 gin context 里记客户真实连接的 context（c.Request 被换成不会取消的之后，重试时靠它认断开）
++const drainClientCtxKey = "apifoo_drain_client_ctx"
 +
 +var drainOnClientGone = os.Getenv("APIFOO_DRAIN_ON_CLIENT_GONE") == "true"
 +
@@ -165,10 +191,19 @@ index 61ef672e0..63242585b 100644
 +// 让各协议的流式回调照常往下解析，直到拿到上游最后的用量。
 +type drainWriter struct {
 +	gin.ResponseWriter
-+	gone atomic.Bool
++	gone     atomic.Bool
++	goneOnce sync.Once
++	goneCh   chan struct{} // 转入吞写模式时关闭，主循环据此开始续读计时
 +}
 +
-+func (w *drainWriter) markGone()    { w.gone.Store(true) }
++func newDrainWriter(w gin.ResponseWriter) *drainWriter {
++	return &drainWriter{ResponseWriter: w, goneCh: make(chan struct{})}
++}
++
++func (w *drainWriter) markGone() {
++	w.gone.Store(true)
++	w.goneOnce.Do(func() { close(w.goneCh) })
++}
 +func (w *drainWriter) isGone() bool { return w.gone.Load() }
 +
 +func (w *drainWriter) Write(p []byte) (int, error) {
@@ -176,7 +211,7 @@ index 61ef672e0..63242585b 100644
 +		return len(p), nil
 +	}
 +	if _, err := w.ResponseWriter.Write(p); err != nil {
-+		w.gone.Store(true)
++		w.markGone()
 +	}
 +	return len(p), nil
 +}
@@ -186,7 +221,7 @@ index 61ef672e0..63242585b 100644
 +		return len(s), nil
 +	}
 +	if _, err := w.ResponseWriter.WriteString(s); err != nil {
-+		w.gone.Store(true)
++		w.markGone()
 +	}
 +	return len(s), nil
 +}
@@ -204,7 +239,7 @@ index 61ef672e0..63242585b 100644
 +		return nil
 +	}
 +	if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil {
-+		w.gone.Store(true)
++		w.markGone()
 +	}
 +	return nil
 +}
@@ -212,10 +247,10 @@ index 61ef672e0..63242585b 100644
 +func (w *drainWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 diff --git a/relay/helper/stream_scanner_drain_test.go b/relay/helper/stream_scanner_drain_test.go
 new file mode 100644
-index 000000000..f67e9966d
+index 000000000..2b85e2d77
 --- /dev/null
 +++ b/relay/helper/stream_scanner_drain_test.go
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,345 @@
 +package helper
 +
 +// [apifoo-drain] 客户断开后读完上游再计费的测试
@@ -399,6 +434,24 @@ index 000000000..f67e9966d
 +	assert.Equal(t, relaycommon.StreamEndReasonClientGone, r.info.StreamStatus.EndReason)
 +}
 +
++// 客户没断开、只是写失败（比如收得太慢被写超时掐掉）转入续读时，也要受 maxDrainDuration 限制（12-02 修）
++func TestDrain_WriteFailureDeadline(t *testing.T) {
++	withDrain(t, true)
++	old := maxDrainDuration
++	maxDrainDuration = 200 * time.Millisecond
++	t.Cleanup(func() { maxDrainDuration = old })
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	fw := &failingWriter{ResponseWriter: c.Writer}
++	r := startDrainRun(t, fw, recorder)
++	r.send(t, "data: first\n")
++	r.waitFirst(t)
++	fw.fail = true
++	r.send(t, "data: second\n") // 写客户失败 → 转入续读；之后上游不再发东西，客户连接也没断
++	r.waitDone(t)               // 到点就停，不用等上游空闲超时
++	assert.Equal(t, relaycommon.StreamEndReasonClientGone, r.info.StreamStatus.EndReason)
++}
++
 +func TestDrain_NoDisconnectUnchanged(t *testing.T) {
 +	withDrain(t, true)
 +	recorder := httptest.NewRecorder()
@@ -432,6 +485,116 @@ index 000000000..f67e9966d
 +	assert.True(t, drainEnabledFor(&http.Response{}), "empty allowlist = all upstreams")
 +	drainOnClientGone = false
 +	assert.False(t, drainEnabledFor(mk("https://relay-a.example/v1/responses")), "master switch off")
++}
++
++// 12-02 修：续读到点时扫描协程还在写 ReceivedResponseCount，日志不能在 cleanup 之前读它（开 -race 跑）
++func TestDrain_DeadlineLogNoRace(t *testing.T) {
++	withDrain(t, true)
++	old := maxDrainDuration
++	maxDrainDuration = 100 * time.Millisecond
++	t.Cleanup(func() { maxDrainDuration = old })
++
++	ctx, cancel := context.WithCancel(context.Background())
++	pr, pw := io.Pipe()
++	defer pr.Close()
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
++	info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
++	stopFeed := make(chan struct{})
++	go func() {
++		for {
++			select {
++			case <-stopFeed:
++				_ = pw.Close()
++				return
++			default:
++			}
++			if _, err := io.WriteString(pw, "data: x\n"); err != nil {
++				return
++			}
++		}
++	}()
++	done := make(chan struct{})
++	go func() {
++		StreamScannerHandler(c, &http.Response{Body: pr}, info, func(data string, sr *StreamResult) {
++			_ = StringData(c, data)
++		})
++		close(done)
++	}()
++	time.Sleep(20 * time.Millisecond)
++	cancel()
++	select {
++	case <-done:
++	case <-time.After(3 * time.Second):
++		t.Fatal("not returned")
++	}
++	close(stopFeed)
++	t.Logf("end=%s", info.StreamStatus.Summary())
++}
++
++// 12-02 修：同一个 gin.Context 第二次进 StreamScannerHandler（失败重试换渠道）时，
++// 要用第一次记下的真实客户连接认断开、沿用已断开的 drainWriter，30 分钟上限照样生效
++func TestDrain_RetryReentrySeesDisconnect(t *testing.T) {
++	withDrain(t, true)
++	old := maxDrainDuration
++	maxDrainDuration = 100 * time.Millisecond
++	t.Cleanup(func() { maxDrainDuration = old })
++
++	ctx, cancel := context.WithCancel(context.Background())
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(ctx)
++
++	// 第一次：出字后客户断开，随后上游发 error 事件（模拟 Claude 中途报错 -> handler 返回错误 -> 控制器重试）
++	pr1, pw1 := io.Pipe()
++	info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
++	first := make(chan struct{})
++	done1 := make(chan struct{})
++	go func() {
++		StreamScannerHandler(c, &http.Response{Body: pr1}, info, func(data string, sr *StreamResult) {
++			_ = StringData(c, data)
++			if data == "first" {
++				close(first)
++			}
++		})
++		close(done1)
++	}()
++	_, _ = io.WriteString(pw1, "data: first\n")
++	<-first
++	cancel()
++	time.Sleep(20 * time.Millisecond)
++	_ = pw1.Close()
++	<-done1
++	t.Logf("after 1st call: ctx.Err=%v writer=%T", c.Request.Context().Err(), c.Writer)
++
++	// 第二次（重试）：上游一直慢慢出字，不结束
++	pr2, pw2 := io.Pipe()
++	defer pw2.Close()
++	info2 := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
++	done2 := make(chan struct{})
++	go func() {
++		StreamScannerHandler(c, &http.Response{Body: pr2}, info2, func(data string, sr *StreamResult) {
++			_ = StringData(c, data)
++		})
++		close(done2)
++	}()
++	go func() {
++		for i := 0; i < 50; i++ {
++			if _, err := io.WriteString(pw2, "data: y\n"); err != nil {
++				return
++			}
++			time.Sleep(20 * time.Millisecond)
++		}
++	}()
++	select {
++	case <-done2:
++		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info2.StreamStatus.EndReason)
++	case <-time.After(700 * time.Millisecond):
++		t.Errorf("2nd call still running after 7x maxDrainDuration: client gone never noticed, 30-min cap not applied")
++		_ = pw2.Close()
++		<-done2
++	}
 +}
 -- 
 2.53.0
