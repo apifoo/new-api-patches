@@ -1,0 +1,1084 @@
+From e63d1583ab5c3abf815d1ea6af03bcefd9b49e19 Mon Sep 17 00:00:00 2001
+From: apifoo <ops@api.foo>
+Date: Wed, 2 Dec 2026 06:43:55 +0800
+Subject: [PATCH] apifoo: per-group billing expressions (group::model
+ overrides)
+
+Lets a group price a tiered_expr model by its own expression, like a
+per-group channel price: billing_setting.group_billing_expr maps
+"group::model" to an expression. Requests in that group are reserved and
+settled with it; an auto-group / cross-group switch re-prices by the new
+group. Other groups and ratio-mode models are unchanged.
+
+An override must compile, pass the model-expression smoke test and be a
+plain token price (no param / u / image_count / fixed); otherwise the model
+price is used. /api/pricing returns the viewer's usable groups' own prices
+as group_billing_expr, and the pricing page shows each group's own price
+("all groups" shows the group whose real price is lowest).
+---
+ controller/apifoo_group_pricing_test.go       | 25 +++++
+ controller/pricing.go                         | 13 +++
+ model/pricing.go                              |  2 +
+ pkg/billingexpr/types.go                      |  1 +
+ relay/helper/apifoo_group_price_test.go       | 57 +++++++++++
+ relay/helper/price.go                         |  4 +-
+ service/apifoo_group_settle_test.go           | 62 ++++++++++++
+ service/tiered_settle.go                      | 50 +++++++++-
+ .../apifoo_group_billing_expr_test.go         | 67 +++++++++++++
+ setting/billing_setting/tiered_billing.go     | 96 +++++++++++++++++++
+ .../__tests__/apifoo-group-pricing.test.ts    | 85 ++++++++++++++++
+ .../pricing/components/cached-price-cell.tsx  | 12 ++-
+ .../pricing/components/model-card.tsx         | 18 ++--
+ .../pricing/components/model-details.tsx      | 69 +++++++++----
+ .../pricing/components/model-price-cell.tsx   | 23 +++--
+ web/src/features/pricing/lib/dynamic-price.ts | 41 +++++++-
+ .../features/pricing/lib/plugin-pricing.ts    | 12 +++
+ web/src/features/pricing/types.ts             |  2 +
+ 18 files changed, 602 insertions(+), 37 deletions(-)
+ create mode 100644 controller/apifoo_group_pricing_test.go
+ create mode 100644 relay/helper/apifoo_group_price_test.go
+ create mode 100644 service/apifoo_group_settle_test.go
+ create mode 100644 setting/billing_setting/apifoo_group_billing_expr_test.go
+ create mode 100644 web/src/features/pricing/__tests__/apifoo-group-pricing.test.ts
+
+diff --git a/controller/apifoo_group_pricing_test.go b/controller/apifoo_group_pricing_test.go
+new file mode 100644
+index 000000000..aaa507510
+--- /dev/null
++++ b/controller/apifoo_group_pricing_test.go
+@@ -0,0 +1,25 @@
++package controller
++
++import (
++	"testing"
++
++	"github.com/QuantumNous/new-api/model"
++	"github.com/stretchr/testify/require"
++)
++
++// apifoo patch: viewers only get the own prices of groups they can use, and
++// the shared pricing cache is not modified.
++func TestApifooFilterPricingGroupBillingExpr(t *testing.T) {
++	shared := map[string]string{"vip": "tier(\"a\", p * 4)", "hidden": "tier(\"b\", p * 9)"}
++	in := []model.Pricing{{ModelName: "m", EnableGroup: []string{"vip", "hidden"}, GroupBillingExpr: shared}}
++
++	out := filterPricingByUsableGroups(in, map[string]string{"vip": "VIP"})
++	require.Len(t, out, 1)
++	require.Equal(t, []string{"vip"}, out[0].EnableGroup)
++	require.Equal(t, map[string]string{"vip": "tier(\"a\", p * 4)"}, out[0].GroupBillingExpr)
++	require.Len(t, shared, 2, "cache map untouched")
++
++	out = filterPricingByUsableGroups([]model.Pricing{{ModelName: "m", EnableGroup: []string{"vip", "x"},
++		GroupBillingExpr: map[string]string{"hidden": "tier(\"b\", p * 9)"}}}, map[string]string{"vip": "VIP"})
++	require.Nil(t, out[0].GroupBillingExpr)
++}
+diff --git a/controller/pricing.go b/controller/pricing.go
+index d6bf0d4cf..6aa75c2da 100644
+--- a/controller/pricing.go
++++ b/controller/pricing.go
+@@ -33,6 +33,19 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
+ 		}
+ 		if len(groups) > 0 {
+ 			item.EnableGroup = groups
++			// apifoo patch: only the viewer's usable groups' own prices.
++			if len(item.GroupBillingExpr) > 0 {
++				own := make(map[string]string, len(item.GroupBillingExpr))
++				for group, expr := range item.GroupBillingExpr {
++					if _, ok := usableGroup[group]; ok {
++						own[group] = expr
++					}
++				}
++				item.GroupBillingExpr = nil
++				if len(own) > 0 {
++					item.GroupBillingExpr = own
++				}
++			}
+ 			filtered = append(filtered, item)
+ 		}
+ 	}
+diff --git a/model/pricing.go b/model/pricing.go
+index fa2894c2a..565eb1013 100644
+--- a/model/pricing.go
++++ b/model/pricing.go
+@@ -47,6 +47,7 @@ type Pricing struct {
+ 	SupportedEndpointTypes []constant.EndpointType              `json:"supported_endpoint_types"`
+ 	BillingMode            string                               `json:"billing_mode,omitempty"`
+ 	BillingExpr            string                               `json:"billing_expr,omitempty"`
++	GroupBillingExpr       map[string]string                    `json:"group_billing_expr,omitempty"` // apifoo patch: group -> own expression
+ 	BillingUsageSchema     map[string]jsplugin.UsageFieldSchema `json:"billing_usage_schema,omitempty"`
+ 	BillingUsageExamples   []jsplugin.UsageExample              `json:"billing_usage_examples,omitempty"`
+ 	PricingVersion         string                               `json:"pricing_version,omitempty"`
+@@ -411,6 +412,7 @@ func updatePricing() {
+ 			if expr, ok := billing_setting.GetBillingExpr(model); ok && strings.TrimSpace(expr) != "" {
+ 				pricing.BillingMode = billingMode
+ 				pricing.BillingExpr = expr
++				pricing.GroupBillingExpr = billing_setting.GetGroupBillingExprsForModel(model)
+ 			}
+ 		} else if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved && target.Declared != "" {
+ 			if tailMode := billing_setting.GetBillingMode(target.Declared); tailMode == "tiered_expr" {
+diff --git a/pkg/billingexpr/types.go b/pkg/billingexpr/types.go
+index ab0d6e429..e0275eeca 100644
+--- a/pkg/billingexpr/types.go
++++ b/pkg/billingexpr/types.go
+@@ -79,6 +79,7 @@ type BillingSnapshot struct {
+ 	EstimatedFixedPrice       *float64       `json:"estimated_fixed_price,omitempty"`
+ 	QuotaPerUnit              float64        `json:"quota_per_unit"`
+ 	ExprVersion               int            `json:"expr_version"`
++	PricedGroup               string         `json:"priced_group,omitempty"` // apifoo patch: group whose expression was frozen
+ 	TaskUsageBilling          bool           `json:"task_usage_billing,omitempty"`
+ 	UsageFacts                map[string]any `json:"usage_facts,omitempty"`
+ }
+diff --git a/relay/helper/apifoo_group_price_test.go b/relay/helper/apifoo_group_price_test.go
+new file mode 100644
+index 000000000..9d2e04fa8
+--- /dev/null
++++ b/relay/helper/apifoo_group_price_test.go
+@@ -0,0 +1,57 @@
++package helper
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/QuantumNous/new-api/pkg/billingexpr"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/QuantumNous/new-api/setting/billing_setting"
++	"github.com/QuantumNous/new-api/setting/config"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++// apifoo patch: a request in a group with its own expression is priced by it.
++func TestApifooModelPriceHelperUsesGroupExpr(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	saved := map[string]string{}
++	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
++		saved[key] = value
++		return nil
++	}))
++	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
++		"billing_setting.billing_mode":         `{"group-price-model":"tiered_expr"}`,
++		"billing_setting.billing_expr":         `{"group-price-model":"tier(\"base\", p * 2 + c * 10)"}`,
++		billing_setting.GroupBillingExprOption: `{"default::group-price-model":"tier(\"own\", p * 4 + c * 20)"}`,
++	}))
++
++	run := func(group string) (int, *billingexpr.BillingSnapshot) {
++		recorder := httptest.NewRecorder()
++		ctx, _ := gin.CreateTestContext(recorder)
++		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
++		ctx.Set("group", group)
++		info := &relaycommon.RelayInfo{
++			OriginModelName:     "group-price-model",
++			UserGroup:           group,
++			UsingGroup:          group,
++			BillingRequestInput: &billingexpr.RequestInput{},
++		}
++		price, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
++		require.NoError(t, err)
++		return price.QuotaToPreConsume, info.TieredBillingSnapshot
++	}
++
++	quota, snap := run("default")
++	require.Equal(t, 2000, quota) // 1000 * 4 / 1M * 500K
++	require.Equal(t, "own", snap.EstimatedTier)
++	require.Equal(t, `tier("own", p * 4 + c * 20)`, snap.ExprString)
++	require.Equal(t, "default", snap.PricedGroup)
++
++	quota, snap = run("vip")
++	require.Equal(t, 1000, quota) // model price p * 2
++	require.Equal(t, "base", snap.EstimatedTier)
++}
+diff --git a/relay/helper/price.go b/relay/helper/price.go
+index 2580a9c43..c4e2b7ba6 100644
+--- a/relay/helper/price.go
++++ b/relay/helper/price.go
+@@ -342,7 +342,8 @@ func resolveBillingModelName(origin string) string {
+ }
+ 
+ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billingModelName string, promptTokens int, groupRatioInfo hosttypes.GroupRatioInfo) (hosttypes.PriceData, error) {
+-	exprStr, ok := billing_setting.GetBillingExpr(billingModelName)
++	// apifoo patch: a group may have its own expression for this model.
++	exprStr, ok := billing_setting.ResolveGroupBillingExpr(info.UsingGroup, billingModelName)
+ 	if !ok {
+ 		return hosttypes.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", billingModelName)
+ 	}
+@@ -440,6 +441,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
+ 		QuotaPerUnit:              common.QuotaPerUnit,
+ 		ExprVersion:               billingexpr.ExprVersion(exprStr),
+ 	}
++	snapshot.PricedGroup = info.UsingGroup // apifoo patch: re-price only on a real group switch
+ 	info.TieredBillingSnapshot = snapshot
+ 	info.BillingRequestInput = &requestInput
+ 
+diff --git a/service/apifoo_group_settle_test.go b/service/apifoo_group_settle_test.go
+new file mode 100644
+index 000000000..1a140bf7e
+--- /dev/null
++++ b/service/apifoo_group_settle_test.go
+@@ -0,0 +1,62 @@
++package service
++
++import (
++	"testing"
++
++	"github.com/QuantumNous/new-api/pkg/billingexpr"
++	"github.com/QuantumNous/new-api/setting/billing_setting"
++	"github.com/QuantumNous/new-api/setting/config"
++	"github.com/stretchr/testify/require"
++)
++
++// apifoo patch: moving to a group with its own expression (auto group / cross
++// group retry) re-prices the reservation and the settlement by that group.
++func TestApifooGroupSwitchUsesGroupExpr(t *testing.T) {
++	saved := map[string]string{}
++	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
++		saved[key] = value
++		return nil
++	}))
++	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
++		"billing_setting.billing_mode":         `{"group-switch-model":"tiered_expr"}`,
++		"billing_setting.billing_expr":         `{"group-switch-model":"tier(\"base\", p * 2 + c * 10)"}`,
++		billing_setting.GroupBillingExprOption: `{"g-own::group-switch-model":"tier(\"own\", p * 4 + c * 20)"}`,
++	}))
++
++	info := makeRelayInfo(`tier("base", p * 2 + c * 10)`, 1, 1000, 0)
++	info.TieredBillingSnapshot.ModelName = "group-switch-model"
++	info.TieredBillingSnapshot.PreConsumeMultiplier = 1
++	info.TieredBillingSnapshot.PricedGroup = "g-start"
++	info.UsingGroup = "g-start"
++
++	// Same group, option changed mid-request: price stays frozen.
++	info.PriceData.GroupRatioInfo.GroupRatio = 1
++	snap, err := refreshTieredBillingGroup(info)
++	require.NoError(t, err)
++	require.Equal(t, `tier("base", p * 2 + c * 10)`, snap.ExprString)
++	require.Equal(t, 1000, info.TieredBillingSnapshot.EstimatedQuotaAfterGroup)
++
++	// Same ratio, different group with its own price: must still re-price.
++	info.UsingGroup = "g-own"
++	info.PriceData.GroupRatioInfo.GroupRatio = 1
++	snap, err = refreshTieredBillingGroup(info)
++	require.NoError(t, err)
++	require.Equal(t, `tier("own", p * 4 + c * 20)`, snap.ExprString)
++	require.Equal(t, 2000, snap.EstimatedQuotaAfterGroup)
++
++	ok, quota, result := TryTieredSettle(info, billingexpr.TokenParams{P: 1000, C: 1000})
++	require.True(t, ok)
++	require.Equal(t, 12000, quota) // (1000*4 + 1000*20) / 1M * 500K
++	require.Equal(t, "own", result.MatchedTier)
++
++	// Back to a group without its own price, with ratio 1.5.
++	info.UsingGroup = "g-plain"
++	info.PriceData.GroupRatioInfo.GroupRatio = 1.5
++	snap, err = refreshTieredBillingGroup(info)
++	require.NoError(t, err)
++	require.Equal(t, `tier("base", p * 2 + c * 10)`, snap.ExprString)
++	require.Equal(t, 1500, snap.EstimatedQuotaAfterGroup)
++	_, quota, _ = TryTieredSettle(info, billingexpr.TokenParams{P: 1000, C: 1000})
++	require.Equal(t, 9000, quota) // (2000 + 10000) / 1M * 500K * 1.5
++}
+diff --git a/service/tiered_settle.go b/service/tiered_settle.go
+index b3d486fa8..eaef919a4 100644
+--- a/service/tiered_settle.go
++++ b/service/tiered_settle.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/QuantumNous/new-api/relaykit/dto"
+ 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
+ 	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/QuantumNous/new-api/setting/billing_setting"
+ 	hosttypes "github.com/QuantumNous/new-api/types"
+ 	"github.com/gin-gonic/gin"
+ )
+@@ -184,8 +185,12 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
+ 		return nil, nil
+ 	}
+ 
++	exprChanged, err := refreshTieredBillingGroupExpr(relayInfo, snap)
++	if err != nil {
++		return nil, err
++	}
+ 	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
+-	if snap.GroupRatio == groupRatio {
++	if snap.GroupRatio == groupRatio && !exprChanged {
+ 		return snap, nil
+ 	}
+ 
+@@ -199,6 +204,49 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
+ 	return snap, nil
+ }
+ 
++// refreshTieredBillingGroupExpr (apifoo patch) swaps in the selected group's
++// own expression when a request moves to a group priced differently, and
++// re-estimates the pre-consume amount before the group ratio.
++func refreshTieredBillingGroupExpr(relayInfo *relaycommon.RelayInfo, snap *billingexpr.BillingSnapshot) (bool, error) {
++	// Only a real group switch re-prices: an option change in the middle of a
++	// request keeps the price frozen at its start, as upstream does.
++	if snap.PricedGroup == "" || snap.PricedGroup == relayInfo.UsingGroup {
++		return false, nil
++	}
++	exprStr, ok := billing_setting.ResolveGroupBillingExpr(relayInfo.UsingGroup, snap.ModelName)
++	if !ok || exprStr == snap.ExprString {
++		return false, nil
++	}
++	requestInput := billingexpr.RequestInput{}
++	if relayInfo.BillingRequestInput != nil {
++		requestInput = *relayInfo.BillingRequestInput
++	}
++	if snap.EstimatedImageCount != nil {
++		requestInput.ImageCount = snap.EstimatedImageCount
++	}
++	exprHash := billingexpr.ExprHashString(exprStr)
++	rawCost, trace, err := billingexpr.RunExprByHashWithRequest(exprStr, exprHash, billingexpr.TokenParams{
++		P:   float64(snap.EstimatedPromptTokens),
++		Len: float64(snap.EstimatedPromptTokens),
++	}, requestInput)
++	if err != nil {
++		return false, err
++	}
++	quotaBeforeGroup := rawCost / 1_000_000 * snap.QuotaPerUnit
++	if trace.BillingUnit != billingexpr.BillingUnitRequest && snap.PreConsumeMultiplier > 0 {
++		quotaBeforeGroup *= snap.PreConsumeMultiplier
++	}
++	snap.PricedGroup = relayInfo.UsingGroup
++	snap.ExprString = exprStr
++	snap.ExprHash = exprHash
++	snap.ExprVersion = billingexpr.ExprVersion(exprStr)
++	snap.EstimatedQuotaBeforeGroup = quotaBeforeGroup
++	snap.EstimatedTier = trace.MatchedTier
++	snap.EstimatedBillingUnit = trace.BillingUnit
++	snap.EstimatedFixedPrice = trace.FixedPrice
++	return true, nil
++}
++
+ // PrepareTieredBillingForSelectedGroup refreshes routing-dependent billing
+ // state before an upstream attempt. An existing session reserves any higher
+ // estimate before sending. If the initial group was free and skipped
+diff --git a/setting/billing_setting/apifoo_group_billing_expr_test.go b/setting/billing_setting/apifoo_group_billing_expr_test.go
+new file mode 100644
+index 000000000..6057c6cd1
+--- /dev/null
++++ b/setting/billing_setting/apifoo_group_billing_expr_test.go
+@@ -0,0 +1,67 @@
++package billing_setting_test
++
++import (
++	"testing"
++
++	"github.com/QuantumNous/new-api/setting/billing_setting"
++	"github.com/QuantumNous/new-api/setting/config"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// apifoo patch: per-group billing expressions.
++func TestApifooGroupBillingExprLookup(t *testing.T) {
++	saved := map[string]string{}
++	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
++		saved[key] = value
++		return nil
++	}))
++	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
++
++	const base = `tier("base", p * 2 + c * 10)`
++	const own = `tier("base", p * 4 + c * 20)`
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
++		"billing_setting.billing_mode": `{"m-tier":"tiered_expr","m-ratio":"ratio"}`,
++		"billing_setting.billing_expr": `{"m-tier":"tier(\"base\", p * 2 + c * 10)"}`,
++		billing_setting.GroupBillingExprOption: `{"g1::m-tier":"tier(\"base\", p * 4 + c * 20)",` +
++			`"g1::m-ratio":"tier(\"base\", p * 9)","g2::m-tier":"tier(\"base\", p *",` +
++			`"g4::m-tier":"param(\"stream\") == true ? tier(\"s\", p * 9) : tier(\"n\", p * 9)",` +
++			`"g5::m-tier":"tier(\"f\", fixed(0.5))"}`,
++	}))
++
++	expr, ok := billing_setting.GetGroupBillingExpr("g1", "m-tier")
++	require.True(t, ok)
++	assert.Equal(t, own, expr)
++
++	expr, ok = billing_setting.ResolveGroupBillingExpr("g1", "m-tier")
++	require.True(t, ok)
++	assert.Equal(t, own, expr, "group's own expression wins")
++
++	expr, ok = billing_setting.ResolveGroupBillingExpr("g3", "m-tier")
++	require.True(t, ok)
++	assert.Equal(t, base, expr, "group without its own expression pays the model price")
++
++	expr, ok = billing_setting.ResolveGroupBillingExpr("g2", "m-tier")
++	require.True(t, ok)
++	assert.Equal(t, base, expr, "an expression that does not compile is ignored")
++
++	for _, g := range []string{"g4", "g5"} {
++		expr, ok = billing_setting.ResolveGroupBillingExpr(g, "m-tier")
++		require.True(t, ok)
++		assert.Equal(t, base, expr, "%s: request params / fixed prices are not allowed in a group override", g)
++	}
++
++	_, ok = billing_setting.GetGroupBillingExpr("g1", "m-ratio")
++	assert.False(t, ok, "ratio-mode models are never overridden")
++
++	_, ok = billing_setting.GetGroupBillingExpr("", "m-tier")
++	assert.False(t, ok)
++
++	assert.Equal(t, map[string]string{"g1": own}, billing_setting.GetGroupBillingExprsForModel("m-tier"))
++	assert.Nil(t, billing_setting.GetGroupBillingExprsForModel("m-ratio"))
++
++	// Clearing the option removes every override.
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{billing_setting.GroupBillingExprOption: `{}`}))
++	_, ok = billing_setting.GetGroupBillingExpr("g1", "m-tier")
++	assert.False(t, ok)
++}
+diff --git a/setting/billing_setting/tiered_billing.go b/setting/billing_setting/tiered_billing.go
+index a526d6b9d..a88c57484 100644
+--- a/setting/billing_setting/tiered_billing.go
++++ b/setting/billing_setting/tiered_billing.go
+@@ -6,6 +6,7 @@ import (
+ 	"math"
+ 	"sort"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/QuantumNous/new-api/common"
+ 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+@@ -26,6 +27,10 @@ const (
+ 	maxTaskExprSmokeTests   = 64
+ )
+ 
++// GroupBillingExprOption (apifoo patch) stores per-group overrides of a
++// tiered model's expression, keyed by "group::model".
++const GroupBillingExprOption = "billing_setting.group_billing_expr"
++
+ // BillingSetting is managed by config.GlobalConfig.Register.
+ // DB keys: billing_setting.billing_mode, billing_setting.billing_expr,
+ // billing_setting.plugin_billing_expr
+@@ -33,12 +38,14 @@ type BillingSetting struct {
+ 	BillingMode       map[string]string `json:"billing_mode"`
+ 	BillingExpr       map[string]string `json:"billing_expr"`
+ 	PluginBillingExpr map[string]string `json:"plugin_billing_expr"`
++	GroupBillingExpr  map[string]string `json:"group_billing_expr"` // apifoo patch: "group::model" -> expression
+ }
+ 
+ var billingSetting = BillingSetting{
+ 	BillingMode:       make(map[string]string),
+ 	BillingExpr:       make(map[string]string),
+ 	PluginBillingExpr: make(map[string]string),
++	GroupBillingExpr:  make(map[string]string),
+ }
+ 
+ func init() {
+@@ -78,6 +85,95 @@ func GetBillingExpr(model string) (string, bool) {
+ 	return "", false
+ }
+ 
++// GroupBillingExprKey builds the "group::model" key of GroupBillingExpr.
++func GroupBillingExprKey(group, model string) string {
++	return group + "::" + model
++}
++
++// GetGroupBillingExpr (apifoo patch) returns the group's own expression for a
++// tiered_expr model. An expression that does not compile is ignored so a typo
++// falls back to the model price instead of failing requests.
++func GetGroupBillingExpr(group, model string) (string, bool) {
++	if group == "" || model == "" || len(billingSetting.GroupBillingExpr) == 0 {
++		return "", false
++	}
++	if GetBillingMode(model) != BillingModeTieredExpr {
++		return "", false
++	}
++	expr, ok := billingSetting.GroupBillingExpr[GroupBillingExprKey(group, model)]
++	if !ok || strings.TrimSpace(expr) == "" {
++		return "", false
++	}
++	if !groupBillingExprUsable(expr) {
++		return "", false
++	}
++	return expr, true
++}
++
++// groupBillingExprValid caches, per expression text, whether a group override
++// may be used (apifoo patch).
++var groupBillingExprValid sync.Map
++
++// groupBillingExprUsable (apifoo patch) accepts an override only if it
++// compiles, passes the same smoke test as a saved model expression, and is a
++// plain token price: request params, image counts, task usage facts and fixed
++// per-request prices are rejected, because a request that switches into the
++// group mid-flight was not prepared for them. Rejected ones fall back to the
++// model price; each distinct expression is checked and logged once.
++func groupBillingExprUsable(expr string) bool {
++	if v, ok := groupBillingExprValid.Load(expr); ok {
++		return v.(bool)
++	}
++	reason := ""
++	if _, err := billingexpr.CompileFromCache(expr); err != nil {
++		reason = err.Error()
++	} else if err := smokeTestExpr(expr); err != nil {
++		reason = err.Error()
++	} else {
++		used := billingexpr.UsedVarsByHash(expr, billingexpr.ExprHashString(expr))
++		if used["param"] || used["u"] || used["image_count"] || billingexpr.UsesFixedPricing(expr) {
++			reason = "only plain token prices are allowed (no param / u / image_count / fixed)"
++		}
++	}
++	ok := reason == ""
++	if !ok {
++		common.SysError(fmt.Sprintf("group billing expr ignored (%s): %s", reason, expr))
++	}
++	groupBillingExprValid.Store(expr, ok)
++	return ok
++}
++
++// ResolveGroupBillingExpr (apifoo patch) returns the expression a request in
++// group pays for model: the group's own expression first, then the model's.
++func ResolveGroupBillingExpr(group, model string) (string, bool) {
++	if expr, ok := GetGroupBillingExpr(group, model); ok {
++		return expr, true
++	}
++	return GetBillingExpr(model)
++}
++
++// GetGroupBillingExprsForModel (apifoo patch) lists the valid per-group
++// expressions of model as group -> expression, for pricing display.
++func GetGroupBillingExprsForModel(model string) map[string]string {
++	if len(billingSetting.GroupBillingExpr) == 0 {
++		return nil
++	}
++	var out map[string]string
++	for key := range billingSetting.GroupBillingExpr {
++		group, m, ok := strings.Cut(key, "::")
++		if !ok || m != model || group == "" {
++			continue
++		}
++		if expr, valid := GetGroupBillingExpr(group, model); valid {
++			if out == nil {
++				out = make(map[string]string)
++			}
++			out[group] = expr
++		}
++	}
++	return out
++}
++
+ func GetBuiltinBillingExpr(model string) (string, bool) {
+ 	expression, ok := builtinBillingExpr[model]
+ 	return expression, ok
+diff --git a/web/src/features/pricing/__tests__/apifoo-group-pricing.test.ts b/web/src/features/pricing/__tests__/apifoo-group-pricing.test.ts
+new file mode 100644
+index 000000000..6618ca1f0
+--- /dev/null
++++ b/web/src/features/pricing/__tests__/apifoo-group-pricing.test.ts
+@@ -0,0 +1,85 @@
++/*
++Copyright (C) 2023-2026 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++import { describe, expect, test } from 'vitest'
++
++import {
++  getDisplayPricingGroup,
++  getDynamicPricingTiers,
++} from '../lib/dynamic-price'
++import { getModelForGroup } from '../lib/plugin-pricing'
++import type { PricingModel } from '../types'
++
++// apifoo patch: a group with its own billing expression is shown its own price.
++describe('getModelForGroup', () => {
++  const model = {
++    model_name: 'gemini-4-carbon',
++    quota_type: 0,
++    billing_mode: 'tiered_expr',
++    billing_expr: 'tier("base", p * 2 + c * 10 + cr * 0.1)',
++    group_billing_expr: { own: 'tier("base", p * 4 + c * 20 + cr * 0.2)' },
++  } as unknown as PricingModel
++
++  test('uses the group expression for that group only', () => {
++    expect(getModelForGroup(model, 'own').billing_expr).toBe(
++      'tier("base", p * 4 + c * 20 + cr * 0.2)'
++    )
++    expect(getModelForGroup(model, 'other')).toBe(model)
++    expect(getModelForGroup(model, undefined)).toBe(model)
++    expect(getModelForGroup(model, '')).toBe(model)
++  })
++
++  test('group tiers keep the base tier layout', () => {
++    const base = getDynamicPricingTiers(model)
++    const own = getDynamicPricingTiers(getModelForGroup(model, 'own'))
++    expect(own).toHaveLength(base.length)
++    expect(JSON.stringify(own)).toContain('4')
++    expect(JSON.stringify(own)).not.toEqual(JSON.stringify(base))
++  })
++})
++
++// apifoo patch: "all groups" shows a price some group really charges.
++describe('getDisplayPricingGroup', () => {
++  const model = {
++    model_name: 'gemini-4-carbon',
++    quota_type: 0,
++    billing_mode: 'tiered_expr',
++    billing_expr: 'tier("base", p * 2 + c * 10)',
++    enable_groups: ['cheap-ratio', 'normal'],
++    group_ratio: { 'cheap-ratio': 0.3, normal: 1 },
++    group_billing_expr: { 'cheap-ratio': 'tier("base", p * 10 + c * 50)' },
++  } as unknown as PricingModel
++
++  test('a selected group that offers the model shows itself', () => {
++    expect(getDisplayPricingGroup(model, 'cheap-ratio')).toBe('cheap-ratio')
++    expect(getDisplayPricingGroup(model, 'normal')).toBe('normal')
++  })
++
++  test('all groups pick the lowest real price, not the lowest ratio', () => {
++    // cheap-ratio: (10 + 50) * 0.3 = 18; normal: (2 + 10) * 1 = 12
++    expect(getDisplayPricingGroup(model, 'all')).toBe('normal')
++    expect(getDisplayPricingGroup(model, undefined)).toBe('normal')
++    expect(getDisplayPricingGroup(model, 'auto')).toBe('normal')
++  })
++
++  test('models without per-group prices are unchanged', () => {
++    const plain = { ...model, group_billing_expr: undefined } as PricingModel
++    expect(getDisplayPricingGroup(plain, 'all')).toBe('all')
++    expect(getDisplayPricingGroup(plain, undefined)).toBeUndefined()
++  })
++})
+diff --git a/web/src/features/pricing/components/cached-price-cell.tsx b/web/src/features/pricing/components/cached-price-cell.tsx
+index 3226fa5e7..66f3fe158 100644
+--- a/web/src/features/pricing/components/cached-price-cell.tsx
++++ b/web/src/features/pricing/components/cached-price-cell.tsx
+@@ -24,12 +24,13 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
+ import { DEFAULT_TOKEN_UNIT } from '../constants'
+ import { useBillingTime } from '../hooks/use-billing-time'
+ import {
++  getDisplayPricingGroup,
+   getDynamicDisplayGroupRatio,
+   getDynamicPricingSummary,
+   isUnconfiguredTaskUsageModel,
+ } from '../lib/dynamic-price'
+ import { isTokenBasedModel } from '../lib/model-helpers'
+-import { withBasePricing } from '../lib/plugin-pricing'
++import { getModelForGroup, withBasePricing } from '../lib/plugin-pricing'
+ import { formatPrice, stripTrailingZeros } from '../lib/price'
+ import type { PricingModel } from '../types'
+ import type { ModelPriceCellOptions } from './model-price-cell'
+@@ -44,12 +45,17 @@ export function CachedPriceCell(props: {
+     priceRate = 1,
+     usdExchangeRate = 1,
+     showRechargePrice = false,
+-    selectedGroup,
++    selectedGroup: pickedGroup,
+   } = props.options
++  // apifoo patch: the group actually priced (see getDisplayPricingGroup)
++  const selectedGroup = getDisplayPricingGroup(props.model, pickedGroup)
+ 
+   const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
+ 
+-  const model = useMemo(() => withBasePricing(props.model), [props.model])
++  const model = useMemo(
++    () => withBasePricing(getModelForGroup(props.model, selectedGroup)),
++    [props.model, selectedGroup]
++  )
+   const currency = useSystemConfigStore((state) => state.config.currency)
+   const billingTime = useBillingTime(model.billing_expr)
+   const dynamicSummary = useMemo(
+diff --git a/web/src/features/pricing/components/model-card.tsx b/web/src/features/pricing/components/model-card.tsx
+index 3325c489f..07d586794 100644
+--- a/web/src/features/pricing/components/model-card.tsx
++++ b/web/src/features/pricing/components/model-card.tsx
+@@ -31,6 +31,7 @@ import { DEFAULT_TOKEN_UNIT } from '../constants'
+ import { useBillingTime } from '../hooks/use-billing-time'
+ import {
+   getCardExamplePrice,
++  getDisplayPricingGroup,
+   getDynamicDisplayGroupRatio,
+   getDynamicPriceUnitLabelKey,
+   getDynamicPricingSummary,
+@@ -38,7 +39,7 @@ import {
+ } from '../lib/dynamic-price'
+ import { parseTags } from '../lib/filters'
+ import { isTokenBasedModel } from '../lib/model-helpers'
+-import { withBasePricing } from '../lib/plugin-pricing'
++import { getModelForGroup, withBasePricing } from '../lib/plugin-pricing'
+ import { formatPrice, formatRequestPrice } from '../lib/price'
+ import { taskPriceLabel, taskUsageUnitLabel } from '../lib/task-price-display'
+ import type { PricingModel, PriceType, TokenUnit } from '../types'
+@@ -63,7 +64,12 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
+   const usdExchangeRate = props.usdExchangeRate ?? 1
+   const showRechargePrice = props.showRechargePrice ?? false
+   // Prices summarise the model-level price when ordinary requests pay it.
+-  const model = useMemo(() => withBasePricing(props.model), [props.model])
++  // apifoo patch: the group actually priced (see getDisplayPricingGroup)
++  const selectedGroup = getDisplayPricingGroup(props.model, props.selectedGroup)
++  const model = useMemo(
++    () => withBasePricing(getModelForGroup(props.model, selectedGroup)),
++    [props.model, selectedGroup]
++  )
+   const isTokenBased = isTokenBasedModel(model)
+   const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
+   const tags = parseTags(props.model.tags)
+@@ -84,12 +90,12 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
+       usdExchangeRate,
+       groupRatioMultiplier: getDynamicDisplayGroupRatio(
+         model,
+-        props.selectedGroup
++        selectedGroup
+       ),
+     }),
+     [
+       model,
+-      props.selectedGroup,
++      selectedGroup,
+       billingTime,
+       tokenUnit,
+       showRechargePrice,
+@@ -240,7 +246,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
+             showRechargePrice,
+             priceRate,
+             usdExchangeRate,
+-            props.selectedGroup
++            selectedGroup
+           )}
+           <span className='text-muted-foreground text-xs font-normal'>
+             {' '}
+@@ -258,7 +264,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
+             showRechargePrice,
+             priceRate,
+             usdExchangeRate,
+-            props.selectedGroup
++            selectedGroup
+           )}
+           <span className='text-muted-foreground text-xs font-normal'>
+             {' '}
+diff --git a/web/src/features/pricing/components/model-details.tsx b/web/src/features/pricing/components/model-details.tsx
+index e3351c023..bc9aeb3e6 100644
+--- a/web/src/features/pricing/components/model-details.tsx
++++ b/web/src/features/pricing/components/model-details.tsx
+@@ -81,6 +81,7 @@ import {
+ import { parseTags } from '../lib/filters'
+ import { getAvailableGroups, isTokenBasedModel } from '../lib/model-helpers'
+ import {
++  getModelForGroup,
+   withBasePricing,
+   withOrdinaryPricing,
+   withPluginPricing,
+@@ -1201,20 +1202,51 @@ function ProviderGroupPricingSection(
+       groupRatioMultiplier: 1,
+       usageSchema: props.model.billing_usage_schema,
+     })
+-    const formattedPricesByGroup = new Map(
++    // apifoo patch: each group is drawn with its own tiers and price columns —
++    // a group with its own expression may split tiers or price items
++    // differently from the model price.
++    const groupViews = new Map(
+       availableGroups.map((group) => {
+         const ratio = props.groupRatio[group] || 1
++        const formatOptions = {
++          modelName: props.model.model_name,
++          tokenUnit: props.tokenUnit,
++          showRechargePrice,
++          priceRate: props.priceRate,
++          usdExchangeRate: props.usdExchangeRate,
++          groupRatioMultiplier: ratio,
++          usageSchema: props.model.billing_usage_schema,
++        }
++        const groupModel = getModelForGroup(props.model, group)
++        if (groupModel !== props.model && !props.model.billing_usage_schema) {
++          const groupTiers = getDynamicPricingTiers(groupModel)
++          if (groupTiers.length > 0) {
++            return [
++              group,
++              {
++                tiers: groupTiers,
++                fields: getDynamicPriceFields(groupTiers, {
++                  ...formatOptions,
++                  groupRatioMultiplier: 1,
++                }),
++                formatted: getDynamicFormattedPricesByTier(
++                  groupTiers,
++                  formatOptions
++                ),
++              },
++            ] as const
++          }
++        }
+         return [
+           group,
+-          getDynamicFormattedPricesByTier(dynamicTiers, {
+-            modelName: props.model.model_name,
+-            tokenUnit: props.tokenUnit,
+-            showRechargePrice,
+-            priceRate: props.priceRate,
+-            usdExchangeRate: props.usdExchangeRate,
+-            groupRatioMultiplier: ratio,
+-            usageSchema: props.model.billing_usage_schema,
+-          }),
++          {
++            tiers: dynamicTiers,
++            fields: priceFields,
++            formatted: getDynamicFormattedPricesByTier(
++              dynamicTiers,
++              formatOptions
++            ),
++          },
+         ] as const
+       })
+     )
+@@ -1228,9 +1260,12 @@ function ProviderGroupPricingSection(
+         <div className='space-y-3'>
+           {availableGroups.map((group) => {
+             const ratio = props.groupRatio[group] || 1
+-            const formattedPricesByTier =
+-              formattedPricesByGroup.get(group) ??
+-              new Map<DynamicPricingTier, Map<string, string>>()
++            const view = groupViews.get(group) ?? {
++              tiers: dynamicTiers,
++              fields: priceFields,
++              formatted: new Map<DynamicPricingTier, Map<string, string>>(),
++            }
++            const formattedPricesByTier = view.formatted
+ 
+             return (
+               <div key={group} className='overflow-hidden rounded-lg border'>
+@@ -1244,7 +1279,7 @@ function ProviderGroupPricingSection(
+                   className='rounded-none border-0'
+                   tableClassName='text-sm'
+                   headerRowClassName='hover:bg-transparent'
+-                  data={dynamicTiers}
++                  data={view.tiers}
+                   getRowKey={(tier, tierIndex) =>
+                     `${group}-${tier.label}-${tierIndex}`
+                   }
+@@ -1270,7 +1305,7 @@ function ProviderGroupPricingSection(
+                                     t
+                                   ) ||
+                                   t(
+-                                    dynamicTiers.length > 1
++                                    view.tiers.length > 1
+                                       ? 'Other cases'
+                                       : 'All requests'
+                                   )
+@@ -1283,7 +1318,7 @@ function ProviderGroupPricingSection(
+                             },
+                           },
+                         ]),
+-                    ...priceFields.map((fieldEntry) => {
++                    ...view.fields.map((fieldEntry) => {
+                       const unitLabelKey =
+                         getDynamicPriceUnitLabelKey(fieldEntry)
+                       let unitLabel = taskUsageUnitLabel(
+@@ -1314,7 +1349,7 @@ function ProviderGroupPricingSection(
+                         ),
+                         className: `${thClass} text-right`,
+                         cellClassName: 'py-2.5 text-right font-mono',
+-                        cell: (tier: (typeof dynamicTiers)[number]) =>
++                        cell: (tier: DynamicPricingTier) =>
+                           formattedPricesByTier
+                             .get(tier)
+                             ?.get(fieldEntry.field) ?? '-',
+diff --git a/web/src/features/pricing/components/model-price-cell.tsx b/web/src/features/pricing/components/model-price-cell.tsx
+index e7c2ca1ec..b659c2f9e 100644
+--- a/web/src/features/pricing/components/model-price-cell.tsx
++++ b/web/src/features/pricing/components/model-price-cell.tsx
+@@ -25,13 +25,14 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
+ import { DEFAULT_TOKEN_UNIT } from '../constants'
+ import { useBillingTime } from '../hooks/use-billing-time'
+ import {
++  getDisplayPricingGroup,
+   getDynamicDisplayGroupRatio,
+   getDynamicPriceUnitLabelKey,
+   getDynamicPricingSummary,
+   isUnconfiguredTaskUsageModel,
+ } from '../lib/dynamic-price'
+ import { isTokenBasedModel } from '../lib/model-helpers'
+-import { withBasePricing } from '../lib/plugin-pricing'
++import { getModelForGroup, withBasePricing } from '../lib/plugin-pricing'
+ import { formatPrice, formatRequestPrice } from '../lib/price'
+ import { taskUsageUnitLabel } from '../lib/task-price-display'
+ import type { PricingModel, TokenUnit } from '../types'
+@@ -50,7 +51,15 @@ export function ModelPriceCell(props: {
+   showExpression?: boolean
+ }) {
+   const { t, i18n } = useTranslation()
+-  const model = useMemo(() => withBasePricing(props.model), [props.model])
++  // apifoo patch: the group actually priced (see getDisplayPricingGroup)
++  const selectedGroup = getDisplayPricingGroup(
++    props.model,
++    props.options?.selectedGroup
++  )
++  const model = useMemo(
++    () => withBasePricing(getModelForGroup(props.model, selectedGroup)),
++    [props.model, selectedGroup]
++  )
+   const currency = useSystemConfigStore((state) => state.config.currency)
+   const currencyLabel =
+     currency.quotaDisplayType === 'TOKENS' ? 'USD' : getCurrencyLabel()
+@@ -69,7 +78,7 @@ export function ModelPriceCell(props: {
+         showCurrencySymbol: false,
+         groupRatioMultiplier: getDynamicDisplayGroupRatio(
+           model,
+-          options.selectedGroup
++          selectedGroup
+         ),
+       }),
+     // Currency is read indirectly by the price formatter.
+@@ -80,7 +89,7 @@ export function ModelPriceCell(props: {
+       options.priceRate,
+       options.usdExchangeRate,
+       options.showRechargePrice,
+-      options.selectedGroup,
++      selectedGroup,
+       billingTime,
+       currency,
+     ]
+@@ -196,7 +205,7 @@ export function ModelPriceCell(props: {
+             options.showRechargePrice,
+             options.priceRate,
+             options.usdExchangeRate,
+-            options.selectedGroup,
++            selectedGroup,
+             false
+           ),
+         },
+@@ -209,7 +218,7 @@ export function ModelPriceCell(props: {
+             options.showRechargePrice,
+             options.priceRate,
+             options.usdExchangeRate,
+-            options.selectedGroup,
++            selectedGroup,
+             false
+           ),
+         },
+@@ -223,7 +232,7 @@ export function ModelPriceCell(props: {
+             options.showRechargePrice,
+             options.priceRate,
+             options.usdExchangeRate,
+-            options.selectedGroup,
++            selectedGroup,
+             false
+           ),
+         },
+diff --git a/web/src/features/pricing/lib/dynamic-price.ts b/web/src/features/pricing/lib/dynamic-price.ts
+index 97d838f25..78be91716 100644
+--- a/web/src/features/pricing/lib/dynamic-price.ts
++++ b/web/src/features/pricing/lib/dynamic-price.ts
+@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
+ */
+ import { formatBillingCurrencyFromUSD } from '@/lib/currency'
+ 
+-import { TOKEN_UNIT_DIVISORS } from '../constants'
++import { FILTER_ALL, TOKEN_UNIT_DIVISORS } from '../constants'
+ import type {
+   BillingUsageSchema,
+   BillingUsageUnit,
+@@ -42,7 +42,7 @@ import {
+   type CachePricingMode,
+ } from './cache-pricing'
+ import { getDisplayGroupRatio } from './model-helpers'
+-import { withPluginPricing } from './plugin-pricing'
++import { getModelForGroup, withPluginPricing } from './plugin-pricing'
+ import {
+   evaluateTaskVisualConfig,
+   getTaskNumberFields,
+@@ -188,6 +188,43 @@ export function getTaskPricingUnit(
+   return primaryField?.[1].unit ?? null
+ }
+ 
++// apifoo patch: the group whose price the square shows. A selected group that
++// offers the model shows itself; otherwise (all groups, auto, or a group that
++// does not offer it) the group whose own price — or the model price — times
++// its ratio is lowest, so the shown price is one some group really charges.
++// Models without per-group prices keep the previous behavior.
++export function getDisplayPricingGroup(
++  model: PricingModel,
++  selectedGroup?: string
++): string | undefined {
++  const groups = Array.isArray(model.enable_groups) ? model.enable_groups : []
++  if (selectedGroup && selectedGroup !== FILTER_ALL && groups.includes(selectedGroup)) {
++    return selectedGroup
++  }
++  const own = model.group_billing_expr
++  if (!own || Object.keys(own).length === 0) return selectedGroup
++  const ratios = model.group_ratio || {}
++  let best: string | undefined
++  let bestScore = Number.POSITIVE_INFINITY
++  for (const group of groups) {
++    const ratio = ratios[group]
++    if (group === FILTER_ALL || typeof ratio !== 'number' || !Number.isFinite(ratio)) continue
++    const tier = getDynamicPricingTiers(getModelForGroup(model, group))[0] as
++      | Record<string, unknown>
++      | undefined
++    const unit = (key: string) => {
++      const value = Number(tier?.[key])   // tier prices may be numeric strings
++      return Number.isFinite(value) ? value : 0
++    }
++    const score = ratio * (unit('inputPrice') + unit('outputPrice'))
++    if (score < bestScore) {
++      bestScore = score
++      best = group
++    }
++  }
++  return best ?? selectedGroup
++}
++
+ export function getDynamicDisplayGroupRatio(
+   model: PricingModel,
+   selectedGroup?: string
+diff --git a/web/src/features/pricing/lib/plugin-pricing.ts b/web/src/features/pricing/lib/plugin-pricing.ts
+index 90a621bda..82dd06d7d 100644
+--- a/web/src/features/pricing/lib/plugin-pricing.ts
++++ b/web/src/features/pricing/lib/plugin-pricing.ts
+@@ -85,6 +85,7 @@ export function withPluginPricing(
+     billing_usage_examples: variant.billing_usage_examples,
+     billing_plugin_variants: undefined,
+     ordinary_pricing: undefined,
++    group_billing_expr: undefined, // apifoo patch: per-group prices are chat prices, not the plugin's
+   }
+ }
+ 
+@@ -99,6 +100,17 @@ export function withOrdinaryPricing(model: PricingModel): PricingModel {
+   }
+ }
+ 
++// apifoo patch: the model as priced in `group` — the group's own expression
++// when it has one, otherwise the model unchanged.
++export function getModelForGroup(
++  model: PricingModel,
++  group?: string
++): PricingModel {
++  const own = group ? model.group_billing_expr?.[group] : undefined
++  if (!own || own === model.billing_expr) return model
++  return { ...model, billing_mode: 'tiered_expr', billing_expr: own }
++}
++
+ // The price a model is summarised by: the model-level price when ordinary
+ // requests still pay it, as most requests do; otherwise its plugin prices.
+ export function withBasePricing(model: PricingModel): PricingModel {
+diff --git a/web/src/features/pricing/types.ts b/web/src/features/pricing/types.ts
+index fbb3f7164..a69b111c4 100644
+--- a/web/src/features/pricing/types.ts
++++ b/web/src/features/pricing/types.ts
+@@ -85,6 +85,8 @@ export type PricingModel = {
+   billing_mode?: string
+   /** Raw expression describing dynamic / tiered billing */
+   billing_expr?: string
++  /** apifoo patch: group -> that group's own billing expression */
++  group_billing_expr?: Record<string, string>
+   /** Task-plugin usage facts and their billing units. */
+   billing_usage_schema?: BillingUsageSchema
+   /** Display-only labeled usage vectors for pricing examples. */
+-- 
+2.53.0
+

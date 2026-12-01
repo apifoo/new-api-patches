@@ -3,7 +3,7 @@
 [api.foo](https://api.foo) 运行的是开源项目 [New API](https://github.com/QuantumNous/new-api)（GNU AGPL v3.0）加上本仓库里的补丁。
 按 AGPL v3 第 13 条，这里公开我们改过的全部源码。
 
-api.foo runs the open-source project [New API](https://github.com/QuantumNous/new-api) (GNU AGPL v3.0) with the patch in this repository applied.
+api.foo runs the open-source project [New API](https://github.com/QuantumNous/new-api) (GNU AGPL v3.0) with the patches in this repository applied.
 Per Section 13 of the AGPL v3, this repository publishes the complete set of our source modifications.
 
 ## 怎么得到完整源码 · How to get the complete source
@@ -16,11 +16,14 @@ The running version is the `version` field of `https://api.foo/api/status` (same
 git clone --depth 1 --branch <version> https://github.com/QuantumNous/new-api.git
 cd new-api
 git apply ../apifoo-drain.patch
+git apply ../apifoo-group-price.patch
 printf '%s' "<version>" > VERSION
 docker build -t new-api-patched .
 ```
 
-## 补丁说明 · What the patch does
+## 补丁说明 · What the patches do
+
+### apifoo-drain.patch
 
 `apifoo-drain.patch` 只改 `relay/helper/stream_scanner.go`（另加一个测试文件）：
 
@@ -33,6 +36,22 @@ It changes only `relay/helper/stream_scanner.go` (plus a test file):
 - Default behavior is identical to upstream.
 - With `APIFOO_DRAIN_ON_CLIENT_GONE=true`, when a client disconnects mid-stream the upstream connection is kept open, output is discarded, and the request is billed by the upstream's reported usage (up to 30 minutes).
 - `APIFOO_DRAIN_HOSTS`: comma-separated upstream host suffixes the behavior applies to (empty = all upstreams).
+
+### apifoo-group-price.patch
+
+分组专属价：让某个分组对「按表达式计价」的模型使用自己的价格。
+
+- 新配置 `billing_setting.group_billing_expr`：JSON `{"分组::模型": "计价表达式"}`。没有或为 `{}` 时与官方完全一样。
+- 只对全站计价方式是 `tiered_expr` 的模型生效；表达式编译失败会被忽略，退回全站价格。
+- 预扣、结算、自动分组 / 跨组重试换组时都按请求实际所在分组的价格计算，分组倍率照常再乘。
+- `/api/pricing` 返回 `group_billing_expr`，模型广场按选中的分组显示该组价格。
+
+Per-group prices for models billed by expression:
+
+- New option `billing_setting.group_billing_expr`: JSON `{"group::model": "billing expression"}`. Absent or `{}` means upstream behavior.
+- Applies only to models whose billing mode is `tiered_expr`; an override that fails to compile is ignored (the model price is used).
+- Reservation, settlement and auto-group / cross-group retries all use the price of the group the request is actually in; the group ratio still applies.
+- `/api/pricing` returns `group_billing_expr`, and the pricing page shows the selected group's own price.
 
 ## 许可证 · License
 
