@@ -1,4 +1,4 @@
-From 760834e3e99f610377f70d3d1eda673dd0fb2c9e Mon Sep 17 00:00:00 2001
+From ac502934990a74529bfa1b2892fef49c5dd43678 Mon Sep 17 00:00:00 2001
 From: apifoo <ops@api.foo>
 Date: Wed, 2 Dec 2026 06:43:55 +0800
 Subject: [PATCH] apifoo: per-group billing expressions (group::model
@@ -26,13 +26,14 @@ tiers can charge reference images the way some providers bill them.
  controller/pricing.go                         |  13 ++
  model/pricing.go                              |   2 +
  pkg/billingexpr/types.go                      |   1 +
- relay/helper/apifoo_group_price_test.go       |  57 ++++++
+ relay/helper/apifoo_group_price.go            |  22 +++
+ relay/helper/apifoo_group_price_test.go       |  86 +++++++++
  relay/helper/apifoo_image_refs.go             |  93 ++++++++++
  relay/helper/apifoo_image_refs_test.go        | 168 ++++++++++++++++++
  relay/helper/billing_expr_request.go          |   2 +
- relay/helper/price.go                         |   4 +-
- service/apifoo_group_settle_test.go           |  62 +++++++
- service/tiered_settle.go                      |  50 +++++-
+ relay/helper/price.go                         |   9 +-
+ service/apifoo_group_settle_test.go           | 141 +++++++++++++++
+ service/tiered_settle.go                      |  60 ++++++-
  .../apifoo_group_billing_expr_test.go         |  67 +++++++
  setting/billing_setting/tiered_billing.go     |  96 ++++++++++
  .../__tests__/apifoo-group-pricing.test.ts    |  85 +++++++++
@@ -43,8 +44,9 @@ tiers can charge reference images the way some providers bill them.
  web/src/features/pricing/lib/dynamic-price.ts |  41 ++++-
  .../features/pricing/lib/plugin-pricing.ts    |  12 ++
  web/src/features/pricing/types.ts             |   2 +
- 21 files changed, 865 insertions(+), 37 deletions(-)
+ 22 files changed, 1008 insertions(+), 39 deletions(-)
  create mode 100644 controller/apifoo_group_pricing_test.go
+ create mode 100644 relay/helper/apifoo_group_price.go
  create mode 100644 relay/helper/apifoo_group_price_test.go
  create mode 100644 relay/helper/apifoo_image_refs.go
  create mode 100644 relay/helper/apifoo_image_refs_test.go
@@ -139,17 +141,46 @@ index ab0d6e429..e0275eeca 100644
  	TaskUsageBilling          bool           `json:"task_usage_billing,omitempty"`
  	UsageFacts                map[string]any `json:"usage_facts,omitempty"`
  }
+diff --git a/relay/helper/apifoo_group_price.go b/relay/helper/apifoo_group_price.go
+new file mode 100644
+index 000000000..221931f9a
+--- /dev/null
++++ b/relay/helper/apifoo_group_price.go
+@@ -0,0 +1,22 @@
++package helper
++
++import (
++	"github.com/QuantumNous/new-api/pkg/billingexpr"
++	"github.com/QuantumNous/new-api/setting/billing_setting"
++)
++
++// apifooBillingInputVars (apifoo patch) decides which request inputs to freeze
++// at the start of a request. A group's own expression is a plain token price,
++// but an auto-group / cross-group retry can move the request to a group priced
++// by the model expression; whatever that expression reads (param / image_count)
++// must already be in the frozen input, or the new group bills with defaults
++// (empty params, one image). Without a group expression this equals upstream.
++func apifooBillingInputVars(exprStr, model string, used map[string]bool) (needParam, needImageCount bool) {
++	needParam, needImageCount = used["param"], used["image_count"]
++	if global, ok := billing_setting.GetBillingExpr(model); ok && global != exprStr {
++		globalVars := billingexpr.UsedVarsByHash(global, billingexpr.ExprHashString(global))
++		needParam = needParam || globalVars["param"]
++		needImageCount = needImageCount || globalVars["image_count"]
++	}
++	return needParam, needImageCount
++}
 diff --git a/relay/helper/apifoo_group_price_test.go b/relay/helper/apifoo_group_price_test.go
 new file mode 100644
-index 000000000..9d2e04fa8
+index 000000000..a94fa0fc1
 --- /dev/null
 +++ b/relay/helper/apifoo_group_price_test.go
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,86 @@
 +package helper
 +
 +import (
 +	"net/http"
 +	"net/http/httptest"
++	"strings"
 +	"testing"
 +
 +	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -201,6 +232,34 @@ index 000000000..9d2e04fa8
 +	quota, snap = run("vip")
 +	require.Equal(t, 1000, quota) // model price p * 2
 +	require.Equal(t, "base", snap.EstimatedTier)
++}
++
++// apifoo patch (12-02 审查修复)：在专属价组开始的请求，也要把全站价要读的请求参数冻结下来，
++// 以便中途换到用全站价的组时照样收对。没有专属价时入参与官方一致。
++func TestApifooGroupExprFreezesModelExprInputs(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	saved := map[string]string{}
++	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
++		saved[key] = value
++		return nil
++	}))
++	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
++		"billing_setting.billing_mode":         `{"freeze-model":"tiered_expr"}`,
++		"billing_setting.billing_expr":         `{"freeze-model":"tier(\"base\", (p * 2 + c * 10) * (param(\"service_tier\") == \"priority\" ? 2 : 1))"}`,
++		billing_setting.GroupBillingExprOption: `{"g-own::freeze-model":"tier(\"own\", p * 4 + c * 20)"}`,
++	}))
++	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
++	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"freeze-model","service_tier":"priority"}`))
++	ctx.Request.Header.Set("Content-Type", "application/json")
++	ctx.Set("group", "g-own")
++	info := &relaycommon.RelayInfo{OriginModelName: "freeze-model", UserGroup: "g-own", UsingGroup: "g-own", BillingRequestInput: &billingexpr.RequestInput{}}
++	price, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
++	require.NoError(t, err)
++	require.Equal(t, 2000, price.QuotaToPreConsume) // 按专属价预扣
++	require.Equal(t, "own", info.TieredBillingSnapshot.EstimatedTier)
++	require.NotNil(t, info.BillingRequestInput)
++	require.Contains(t, string(info.BillingRequestInput.Body), `"priority"`)
 +}
 diff --git a/relay/helper/apifoo_image_refs.go b/relay/helper/apifoo_image_refs.go
 new file mode 100644
@@ -489,7 +548,7 @@ index 8b939becf..f71be6166 100644
  	if err != nil {
  		return input, err
 diff --git a/relay/helper/price.go b/relay/helper/price.go
-index 2580a9c43..c4e2b7ba6 100644
+index 2580a9c43..c80846f3d 100644
 --- a/relay/helper/price.go
 +++ b/relay/helper/price.go
 @@ -342,7 +342,8 @@ func resolveBillingModelName(origin string) string {
@@ -502,7 +561,22 @@ index 2580a9c43..c4e2b7ba6 100644
  	if !ok {
  		return hosttypes.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", billingModelName)
  	}
-@@ -440,6 +441,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
+@@ -382,11 +383,12 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
+ 		return hosttypes.PriceData{}, err
+ 	}
+ 
+-	requestInput, err := ResolveIncomingBillingExprRequestInput(c, info, usedVars["param"])
++	needParam, needImageCount := apifooBillingInputVars(exprStr, billingModelName, usedVars) // apifoo patch
++	requestInput, err := ResolveIncomingBillingExprRequestInput(c, info, needParam)
+ 	if err != nil {
+ 		return hosttypes.PriceData{}, err
+ 	}
+-	if usedVars["image_count"] {
++	if needImageCount {
+ 		requestInput, err = ResolveImageBillingRequestInput(c, info, requestInput)
+ 		if err != nil {
+ 			return hosttypes.PriceData{}, err
+@@ -440,6 +442,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
  		QuotaPerUnit:              common.QuotaPerUnit,
  		ExprVersion:               billingexpr.ExprVersion(exprStr),
  	}
@@ -512,10 +586,10 @@ index 2580a9c43..c4e2b7ba6 100644
  
 diff --git a/service/apifoo_group_settle_test.go b/service/apifoo_group_settle_test.go
 new file mode 100644
-index 000000000..1a140bf7e
+index 000000000..26e7d59c1
 --- /dev/null
 +++ b/service/apifoo_group_settle_test.go
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,141 @@
 +package service
 +
 +import (
@@ -578,8 +652,87 @@ index 000000000..1a140bf7e
 +	_, quota, _ = TryTieredSettle(info, billingexpr.TokenParams{P: 1000, C: 1000})
 +	require.Equal(t, 9000, quota) // (2000 + 10000) / 1M * 500K * 1.5
 +}
++
++// apifoo patch (12-02 审查修复)：从有专属价的组换到用全站价的组时，全站价要读的
++// param / image_count 必须已冻结在入参里，否则少收；两边都没有专属价时价格保持冻结（= 官方）。
++func TestApifooGroupSwitchKeepsModelExprInputs(t *testing.T) {
++	saved := map[string]string{}
++	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
++		saved[key] = value
++		return nil
++	}))
++	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
++		"billing_setting.billing_mode": `{"sw-param":"tiered_expr","sw-img":"tiered_expr"}`,
++		"billing_setting.billing_expr": `{"sw-param":"tier(\"base\", (p * 2 + c * 10) * (param(\"service_tier\") == \"priority\" ? 2 : 1))",` +
++			`"sw-img":"tier(\"img\", image_count * 40000)"}`,
++		billing_setting.GroupBillingExprOption: `{"g-own::sw-param":"tier(\"own\", p * 4 + c * 20)","g-own::sw-img":"tier(\"own\", p * 4 + c * 20)"}`,
++	}))
++
++	// param：priority 请求从 g-own 换到 g-plain，按全站价 ×2 收
++	info := makeRelayInfo(`tier("own", p * 4 + c * 20)`, 1, 1000, 0)
++	info.TieredBillingSnapshot.ModelName = "sw-param"
++	info.TieredBillingSnapshot.PreConsumeMultiplier = 1
++	info.TieredBillingSnapshot.PricedGroup = "g-own"
++	info.UsingGroup = "g-plain"
++	info.PriceData.GroupRatioInfo.GroupRatio = 1
++	info.BillingRequestInput = &billingexpr.RequestInput{Body: []byte(`{"service_tier":"priority"}`)}
++	_, err := refreshTieredBillingGroup(info)
++	require.NoError(t, err)
++	_, quota, _ := TryTieredSettle(info, billingexpr.TokenParams{P: 1000, C: 1000})
++	require.Equal(t, 12000, quota) // (2000 + 10000) * 2 / 1M * 500K
++
++	// image_count：n=4 从 g-own 换到 g-plain，按 4 张收；实际只出 2 张按 2 张收
++	n := 4
++	info = makeRelayInfo(`tier("own", p * 4 + c * 20)`, 1, 1000, 0)
++	info.TieredBillingSnapshot.ModelName = "sw-img"
++	info.TieredBillingSnapshot.PreConsumeMultiplier = 1
++	info.TieredBillingSnapshot.PricedGroup = "g-own"
++	info.UsingGroup = "g-plain"
++	info.PriceData.GroupRatioInfo.GroupRatio = 1
++	info.BillingRequestInput = &billingexpr.RequestInput{ImageCount: &n}
++	snap, err := refreshTieredBillingGroup(info)
++	require.NoError(t, err)
++	require.NotNil(t, snap.EstimatedImageCount)
++	require.Equal(t, 4, *snap.EstimatedImageCount)
++	_, quota, _ = TryTieredSettle(info, billingexpr.TokenParams{P: 1000, C: 1000})
++	require.Equal(t, 80000, quota) // 4 * 40000 / 1M * 500K
++	info.UpdateImageCount(2)
++	_, quota, _ = TryTieredSettle(info, billingexpr.TokenParams{P: 1000, C: 1000})
++	require.Equal(t, 40000, quota)
++
++	// 换回专属价组：张数跟着表达式清掉（纯 token 价不按张）
++	info.UsingGroup = "g-own"
++	snap, err = refreshTieredBillingGroup(info)
++	require.NoError(t, err)
++	require.Nil(t, snap.EstimatedImageCount)
++}
++
++// apifoo patch：两边都没有专属价时，请求中途全站价被改、再换组，价格仍冻结在请求开始时（= 官方）。
++func TestApifooGroupSwitchWithoutGroupExprStaysFrozen(t *testing.T) {
++	saved := map[string]string{}
++	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
++		saved[key] = value
++		return nil
++	}))
++	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
++		"billing_setting.billing_mode":         `{"sw-frozen":"tiered_expr"}`,
++		"billing_setting.billing_expr":         `{"sw-frozen":"tier(\"new\", p * 8)"}`,
++		billing_setting.GroupBillingExprOption: `{}`,
++	}))
++	info := makeRelayInfo(`tier("old", p * 2)`, 1, 1000, 0)
++	info.TieredBillingSnapshot.ModelName = "sw-frozen"
++	info.TieredBillingSnapshot.PreConsumeMultiplier = 1
++	info.TieredBillingSnapshot.PricedGroup = "g-a"
++	info.UsingGroup = "g-b"
++	info.PriceData.GroupRatioInfo.GroupRatio = 1
++	snap, err := refreshTieredBillingGroup(info)
++	require.NoError(t, err)
++	require.Equal(t, `tier("old", p * 2)`, snap.ExprString)
++}
 diff --git a/service/tiered_settle.go b/service/tiered_settle.go
-index b3d486fa8..eaef919a4 100644
+index b3d486fa8..48bdd082e 100644
 --- a/service/tiered_settle.go
 +++ b/service/tiered_settle.go
 @@ -9,6 +9,7 @@ import (
@@ -604,7 +757,7 @@ index b3d486fa8..eaef919a4 100644
  		return snap, nil
  	}
  
-@@ -199,6 +204,49 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
+@@ -199,6 +204,59 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
  	return snap, nil
  }
  
@@ -615,6 +768,13 @@ index b3d486fa8..eaef919a4 100644
 +	// Only a real group switch re-prices: an option change in the middle of a
 +	// request keeps the price frozen at its start, as upstream does.
 +	if snap.PricedGroup == "" || snap.PricedGroup == relayInfo.UsingGroup {
++		return false, nil
++	}
++	// Neither group has its own price: keep the price frozen at the request
++	// start exactly as upstream does, even if the model price changed since.
++	_, oldOwn := billing_setting.GetGroupBillingExpr(snap.PricedGroup, snap.ModelName)
++	_, newOwn := billing_setting.GetGroupBillingExpr(relayInfo.UsingGroup, snap.ModelName)
++	if !oldOwn && !newOwn {
 +		return false, nil
 +	}
 +	exprStr, ok := billing_setting.ResolveGroupBillingExpr(relayInfo.UsingGroup, snap.ModelName)
@@ -648,6 +808,9 @@ index b3d486fa8..eaef919a4 100644
 +	snap.EstimatedTier = trace.MatchedTier
 +	snap.EstimatedBillingUnit = trace.BillingUnit
 +	snap.EstimatedFixedPrice = trace.FixedPrice
++	// The new expression may (model price) or may not (group price) bill per
++	// image; the image quantity follows it so actual-count settlement applies.
++	snap.EstimatedImageCount = trace.ImageCount
 +	return true, nil
 +}
 +
