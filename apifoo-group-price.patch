@@ -1,4 +1,4 @@
-From e63d1583ab5c3abf815d1ea6af03bcefd9b49e19 Mon Sep 17 00:00:00 2001
+From 760834e3e99f610377f70d3d1eda673dd0fb2c9e Mon Sep 17 00:00:00 2001
 From: apifoo <ops@api.foo>
 Date: Wed, 2 Dec 2026 06:43:55 +0800
 Subject: [PATCH] apifoo: per-group billing expressions (group::model
@@ -15,28 +15,39 @@ plain token price (no param / u / image_count / fixed); otherwise the model
 price is used. /api/pricing returns the viewer's usable groups' own prices
 as group_billing_expr, and the pricing page shows each group's own price
 ("all groups" shows the group whose real price is lowest).
+
+Image requests also expose the number of reference images to billing
+expressions as param("ref_images") (JSON image / images entries, multipart
+image / image[] files and URL values; mask excluded). Only the count is
+added to the frozen billing input, never the image payload, so per-image
+tiers can charge reference images the way some providers bill them.
 ---
- controller/apifoo_group_pricing_test.go       | 25 +++++
- controller/pricing.go                         | 13 +++
- model/pricing.go                              |  2 +
- pkg/billingexpr/types.go                      |  1 +
- relay/helper/apifoo_group_price_test.go       | 57 +++++++++++
- relay/helper/price.go                         |  4 +-
- service/apifoo_group_settle_test.go           | 62 ++++++++++++
- service/tiered_settle.go                      | 50 +++++++++-
- .../apifoo_group_billing_expr_test.go         | 67 +++++++++++++
- setting/billing_setting/tiered_billing.go     | 96 +++++++++++++++++++
- .../__tests__/apifoo-group-pricing.test.ts    | 85 ++++++++++++++++
- .../pricing/components/cached-price-cell.tsx  | 12 ++-
- .../pricing/components/model-card.tsx         | 18 ++--
- .../pricing/components/model-details.tsx      | 69 +++++++++----
- .../pricing/components/model-price-cell.tsx   | 23 +++--
- web/src/features/pricing/lib/dynamic-price.ts | 41 +++++++-
- .../features/pricing/lib/plugin-pricing.ts    | 12 +++
- web/src/features/pricing/types.ts             |  2 +
- 18 files changed, 602 insertions(+), 37 deletions(-)
+ controller/apifoo_group_pricing_test.go       |  25 +++
+ controller/pricing.go                         |  13 ++
+ model/pricing.go                              |   2 +
+ pkg/billingexpr/types.go                      |   1 +
+ relay/helper/apifoo_group_price_test.go       |  57 ++++++
+ relay/helper/apifoo_image_refs.go             |  93 ++++++++++
+ relay/helper/apifoo_image_refs_test.go        | 168 ++++++++++++++++++
+ relay/helper/billing_expr_request.go          |   2 +
+ relay/helper/price.go                         |   4 +-
+ service/apifoo_group_settle_test.go           |  62 +++++++
+ service/tiered_settle.go                      |  50 +++++-
+ .../apifoo_group_billing_expr_test.go         |  67 +++++++
+ setting/billing_setting/tiered_billing.go     |  96 ++++++++++
+ .../__tests__/apifoo-group-pricing.test.ts    |  85 +++++++++
+ .../pricing/components/cached-price-cell.tsx  |  12 +-
+ .../pricing/components/model-card.tsx         |  18 +-
+ .../pricing/components/model-details.tsx      |  69 +++++--
+ .../pricing/components/model-price-cell.tsx   |  23 ++-
+ web/src/features/pricing/lib/dynamic-price.ts |  41 ++++-
+ .../features/pricing/lib/plugin-pricing.ts    |  12 ++
+ web/src/features/pricing/types.ts             |   2 +
+ 21 files changed, 865 insertions(+), 37 deletions(-)
  create mode 100644 controller/apifoo_group_pricing_test.go
  create mode 100644 relay/helper/apifoo_group_price_test.go
+ create mode 100644 relay/helper/apifoo_image_refs.go
+ create mode 100644 relay/helper/apifoo_image_refs_test.go
  create mode 100644 service/apifoo_group_settle_test.go
  create mode 100644 setting/billing_setting/apifoo_group_billing_expr_test.go
  create mode 100644 web/src/features/pricing/__tests__/apifoo-group-pricing.test.ts
@@ -191,6 +202,292 @@ index 000000000..9d2e04fa8
 +	require.Equal(t, 1000, quota) // model price p * 2
 +	require.Equal(t, "base", snap.EstimatedTier)
 +}
+diff --git a/relay/helper/apifoo_image_refs.go b/relay/helper/apifoo_image_refs.go
+new file mode 100644
+index 000000000..a876c47e9
+--- /dev/null
++++ b/relay/helper/apifoo_image_refs.go
+@@ -0,0 +1,93 @@
++package helper
++
++import (
++	"strings"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/relaykit/dto"
++	"github.com/gin-gonic/gin"
++)
++
++// apifoo patch (G5): per-image pricing can see how many reference images a
++// request carries. Some image providers bill every reference image on top of
++// the output image (e.g. Seedream: +price per input image), but the frozen
++// billing input only keeps model / n / size / quality, so an expression could
++// not tell a plain generation from one with reference images.
++//
++// Only the count is exposed (param("ref_images")); image files, URLs and
++// base64 payloads stay out of the billing input, as upstream intends.
++//
++//   - multipart edits: files and text values under image / image[] / image[N]
++//     (mask is not a reference image)
++//   - JSON: "image" (non-empty string = 1, array = non-empty entries, object = 1)
++//     plus "images" (same rules)
++func apifooReferenceImageCount(c *gin.Context, request *dto.ImageRequest) int {
++	if c != nil && c.Request != nil && c.Request.MultipartForm != nil {
++		form := c.Request.MultipartForm
++		n := 0
++		for key, files := range form.File {
++			if apifooIsReferenceImageField(key) {
++				n += len(files)
++			}
++		}
++		for key, values := range form.Value {
++			if !apifooIsReferenceImageField(key) {
++				continue
++			}
++			for _, v := range values {
++				if strings.TrimSpace(v) != "" {
++					n++
++				}
++			}
++		}
++		return n
++	}
++	if request == nil {
++		return 0
++	}
++	return apifooCountImageField(request.Image) + apifooCountImageField(request.Images)
++}
++
++func apifooIsReferenceImageField(key string) bool {
++	key = strings.TrimSpace(key)
++	return key == "image" || strings.HasPrefix(key, "image[")
++}
++
++func apifooCountImageField(raw []byte) int {
++	if len(raw) == 0 {
++		return 0
++	}
++	var value any
++	if err := common.Unmarshal(raw, &value); err != nil {
++		return 0
++	}
++	return apifooCountImageValue(value, true)
++}
++
++func apifooCountImageValue(value any, top bool) int {
++	switch v := value.(type) {
++	case nil:
++		return 0
++	case string:
++		if strings.TrimSpace(v) == "" {
++			return 0
++		}
++		return 1
++	case []any:
++		if !top {
++			return 1 // nested arrays are not a known shape; count as one entry
++		}
++		n := 0
++		for _, item := range v {
++			n += apifooCountImageValue(item, false)
++		}
++		return n
++	case map[string]any:
++		if len(v) == 0 {
++			return 0
++		}
++		return 1
++	default:
++		return 0
++	}
++}
+diff --git a/relay/helper/apifoo_image_refs_test.go b/relay/helper/apifoo_image_refs_test.go
+new file mode 100644
+index 000000000..8c7484636
+--- /dev/null
++++ b/relay/helper/apifoo_image_refs_test.go
+@@ -0,0 +1,168 @@
++package helper
++
++import (
++	"bytes"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"testing"
++
++	"github.com/QuantumNous/new-api/pkg/billingexpr"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	relayconstant "github.com/QuantumNous/new-api/relay/constant"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++	ojson "github.com/tidwall/gjson"
++)
++
++func apifooImageBillingInput(t *testing.T, c *gin.Context, mode int) billingexpr.RequestInput {
++	t.Helper()
++	request, err := GetAndValidOpenAIImageRequest(c, mode)
++	require.NoError(t, err)
++	input, err := ResolveImageBillingRequestInput(c, &relaycommon.RelayInfo{Request: request}, billingexpr.RequestInput{})
++	require.NoError(t, err)
++	return input
++}
++
++func TestApifooImageRefsJSON(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	for _, tc := range []struct {
++		body string
++		want int64
++	}{
++		{`{"model":"seedream-5-5","prompt":"p"}`, 0},
++		{`{"model":"seedream-5-5","prompt":"p","image":null}`, 0},
++		{`{"model":"seedream-5-5","prompt":"p","image":""}`, 0},
++		{`{"model":"seedream-5-5","prompt":"p","image":"https://a.example/1.png"}`, 1},
++		{`{"model":"seedream-5-5","prompt":"p","image":["https://a.example/1.png"]}`, 1},
++		{`{"model":"seedream-5-5","prompt":"p","image":["https://a.example/1.png","data:image/png;base64,AAAA",""]}`, 2},
++		{`{"model":"seedream-5-5","prompt":"p","image":[]}`, 0},
++		{`{"model":"gpt-image-2","prompt":"p","images":[{"image_url":"https://a.example/1.png"},{"file_id":"f"}]}`, 2},
++		{`{"model":"seedream-5-5","prompt":"p","image":"https://a.example/1.png","images":[{"image_url":"x"}]}`, 2},
++	} {
++		c, _ := gin.CreateTestContext(httptest.NewRecorder())
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewBufferString(tc.body))
++		c.Request.Header.Set("Content-Type", "application/json")
++		input := apifooImageBillingInput(t, c, relayconstant.RelayModeImagesGenerations)
++		got := ojson.GetBytes(input.Body, "ref_images")
++		require.True(t, got.Exists(), tc.body)
++		require.Equal(t, tc.want, got.Int(), tc.body)
++		require.NotContains(t, string(input.Body), "a.example", "image payload must stay out of the billing input")
++		require.NotContains(t, string(input.Body), "base64")
++	}
++}
++
++func TestApifooImageRefsMultipart(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	build := func(t *testing.T, files []string, values map[string][]string) *gin.Context {
++		var body bytes.Buffer
++		w := multipart.NewWriter(&body)
++		require.NoError(t, w.WriteField("model", "seedream-5-5"))
++		require.NoError(t, w.WriteField("prompt", "edit"))
++		require.NoError(t, w.WriteField("size", "1K"))
++		for k, vs := range values {
++			for _, v := range vs {
++				require.NoError(t, w.WriteField(k, v))
++			}
++		}
++		for _, key := range files {
++			part, err := w.CreateFormFile(key, "in.png")
++			require.NoError(t, err)
++			_, err = part.Write([]byte("fake image bytes"))
++			require.NoError(t, err)
++		}
++		require.NoError(t, w.Close())
++		c, _ := gin.CreateTestContext(httptest.NewRecorder())
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
++		c.Request.Header.Set("Content-Type", w.FormDataContentType())
++		return c
++	}
++	for name, tc := range map[string]struct {
++		files  []string
++		values map[string][]string
++		want   int64
++	}{
++		"one file":            {[]string{"image"}, nil, 1},
++		"three image[] files": {[]string{"image[]", "image[]", "image[]"}, nil, 3},
++		"indexed files":       {[]string{"image[0]", "image[1]"}, nil, 2},
++		"mask is not a ref":   {[]string{"image", "mask"}, nil, 1},
++		"url value":           {nil, map[string][]string{"image": {"https://a.example/1.png"}}, 1},
++		"file plus url":       {[]string{"image"}, map[string][]string{"image[]": {"https://a.example/2.png", " "}}, 2},
++		"no image":            {nil, nil, 0},
++	} {
++		t.Run(name, func(t *testing.T) {
++			c := build(t, tc.files, tc.values)
++			input := apifooImageBillingInput(t, c, relayconstant.RelayModeImagesEdits)
++			require.Equal(t, tc.want, ojson.GetBytes(input.Body, "ref_images").Int())
++			require.Equal(t, "1K", ojson.GetBytes(input.Body, "size").String())
++			require.NotContains(t, string(input.Body), "fake image bytes")
++		})
++	}
++}
++
++// A per-image tier expression (file path in APIFOO_SEEDREAM_EXPR) must price size tiers plus
++// reference images at the upstream list price (the group ratio is applied later).
++func TestApifooImageRefsSeedreamExpression(t *testing.T) {
++	path := os.Getenv("APIFOO_SEEDREAM_EXPR")
++	if path == "" {
++		t.Skip("APIFOO_SEEDREAM_EXPR not set")
++	}
++	raw, err := os.ReadFile(path)
++	require.NoError(t, err)
++	expr := strings.TrimSpace(string(raw))
++	require.True(t, billingexpr.UsesFixedPricing(expr))
++	gin.SetMode(gin.TestMode)
++	run := func(t *testing.T, c *gin.Context, mode int) (float64, string) {
++		input := apifooImageBillingInput(t, c, mode)
++		cost, trace, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{}, input)
++		require.NoError(t, err)
++		return cost / 1_000_000, trace.MatchedTier
++	}
++	for _, tc := range []struct {
++		body, tier string
++		want       float64
++	}{
++		{`{"model":"seedream-5-5","prompt":"p"}`, "2K", 0.23},
++		{`{"model":"seedream-5-5","prompt":"p","size":"1K"}`, "1K", 0.13},
++		{`{"model":"seedream-5-5","prompt":"p","size":"1.5K","image":"u"}`, "1.5K+参考图", 0.23},
++		{`{"model":"seedream-5-5","prompt":"p","size":"2K","image":["u","v","w"]}`, "2K+参考图×3", 0.38},
++		{`{"model":"seedream-5-5","prompt":"p","size":"3840x2160","image":["u"]}`, "3K+参考图", 0.57},
++		{`{"model":"seedream-5-5","prompt":"p","size":"1024x1024","image":["u","v"]}`, "1K+参考图×2", 0.23},
++		{`{"model":"seedream-5-5","prompt":"p","size":"1K","image":["1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18"]}`, "1K+参考图×16", 0.93},
++		{`{"model":"seedream-5-5","prompt":"p","size":"1K","n":2,"image":"u"}`, "1K+参考图", 0.36},
++	} {
++		c, _ := gin.CreateTestContext(httptest.NewRecorder())
++		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewBufferString(tc.body))
++		c.Request.Header.Set("Content-Type", "application/json")
++		got, tier := run(t, c, relayconstant.RelayModeImagesGenerations)
++		require.InDelta(t, tc.want, got, 1e-9, tc.body)
++		require.Equal(t, tc.tier, tier, tc.body)
++	}
++	// multipart edit with two uploaded files, 1K
++	var body bytes.Buffer
++	w := multipart.NewWriter(&body)
++	require.NoError(t, w.WriteField("model", "seedream-5-5"))
++	require.NoError(t, w.WriteField("prompt", "edit"))
++	require.NoError(t, w.WriteField("size", "1K"))
++	for i := 0; i < 2; i++ {
++		part, err := w.CreateFormFile("image[]", "in.png")
++		require.NoError(t, err)
++		_, _ = part.Write([]byte("x"))
++	}
++	require.NoError(t, w.Close())
++	c, _ := gin.CreateTestContext(httptest.NewRecorder())
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
++	c.Request.Header.Set("Content-Type", w.FormDataContentType())
++	got, tier := run(t, c, relayconstant.RelayModeImagesEdits)
++	require.InDelta(t, 0.23, got, 1e-9)
++	require.Equal(t, "1K+参考图×2", tier)
++	// without the G5 field (image rolled back) the expression still prices, refs = 0
++	cost, trace, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{}, billingexpr.RequestInput{
++		Body: []byte(`{"model":"seedream-5-5","n":1,"size":"1K","quality":""}`), ImageCount: func() *int { n := 1; return &n }(),
++	})
++	require.NoError(t, err)
++	require.InDelta(t, 0.13, cost/1_000_000, 1e-9)
++	require.Equal(t, "1K", trace.MatchedTier)
++}
+diff --git a/relay/helper/billing_expr_request.go b/relay/helper/billing_expr_request.go
+index 8b939becf..f71be6166 100644
+--- a/relay/helper/billing_expr_request.go
++++ b/relay/helper/billing_expr_request.go
+@@ -65,6 +65,8 @@ func ResolveImageBillingRequestInput(c *gin.Context, info *relaycommon.RelayInfo
+ 	if request.BillingParameters != nil {
+ 		body["parameters"] = request.BillingParameters
+ 	}
++	// apifoo patch (G5): reference image count only (no image payload), readable as param("ref_images")
++	body["ref_images"] = apifooReferenceImageCount(c, request)
+ 	encoded, err := common.Marshal(body)
+ 	if err != nil {
+ 		return input, err
 diff --git a/relay/helper/price.go b/relay/helper/price.go
 index 2580a9c43..c4e2b7ba6 100644
 --- a/relay/helper/price.go
