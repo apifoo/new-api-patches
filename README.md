@@ -17,6 +17,7 @@ git clone --depth 1 --branch <version> https://github.com/QuantumNous/new-api.gi
 cd new-api
 git apply ../apifoo-drain.patch
 git apply ../apifoo-group-price.patch
+git apply ../apifoo-async-image.patch
 printf '%s' "<version>" > VERSION
 docker build -t new-api-patched .
 ```
@@ -54,6 +55,24 @@ Per-group prices for models billed by expression:
 - Reservation, settlement and auto-group / cross-group retries all use the price of the group the request is actually in; the group ratio still applies. The request inputs the model expression reads (params / image count) are frozen at the start even when a group price is used, so a mid-request switch to a group on the model price still bills correctly; with no group price on either side, a group switch keeps the price frozen as upstream does.
 - `/api/pricing` returns `group_billing_expr`, and the pricing page shows the selected group's own price.
 - Image requests expose the number of reference images to billing expressions as `param("ref_images")` (JSON `image` / `images`, multipart `image` / `image[]` files and URL values, `mask` excluded; only the count, never the image payload), for providers that bill each reference image.
+
+### apifoo-async-image.patch
+
+异步生图：给 `/v1/images/generations` 和 `/v1/images/edits` 加异步版本，请求格式与同步接口相同。
+
+- `POST /v1/images/generations/async`、`POST /v1/images/edits/async`：走与同步接口完全相同的中间件链（鉴权、限流、任务插件路由、渠道分配），马上返回 `202` 和任务号；后台用请求体的副本执行同步接口原本的处理函数（`RelayTaskPluginEndpoint` → `Relay`），预扣、重试、结算都与同步一致，补丁本身不写任何计费逻辑。`stream` 为真的请求被拒绝（与同步接口的判断方式相同）。
+- `GET /v1/images/tasks/<task_id>`：只读令牌校验，只对提交时的那把令牌可见，不限流、不计费。任务记录存在 Redis（24 小时）；运行中的任务每分钟写一次心跳，超过 5 分钟没有心跳（进程已不在）才报失败。
+- `GET /v1/images/files/<task_id>-<n>.<ext>`：生成的图片存到本地目录，用随机任务号作文件名，24 小时后删除。上游返回图片链接时先下载（使用 New API 自带的防 SSRF 客户端）。
+- 进程收到停止信号时最多等 6 秒；已计费但还在保存图片的任务记为完成（返回上游原始结果），仍在生成的记为失败并写日志。
+- 环境变量：`APIFOO_ASYNC_IMAGE=true` 开启（默认关闭，与官方完全一样）；`APIFOO_ASYNC_IMAGE_DIR`、`APIFOO_ASYNC_IMAGE_PUBLIC_BASE`、`APIFOO_ASYNC_IMAGE_MAX_INFLIGHT`（默认 200）、`APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_PER_USER`（默认 20）、`APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_MB`（默认 1024）。需要 Redis。
+
+Async image generation for `/v1/images/generations` and `/v1/images/edits`, with the same request format as the synchronous endpoints:
+
+- `POST /v1/images/generations/async` and `POST /v1/images/edits/async` run behind exactly the same middleware chain as the synchronous endpoints (auth, rate limit, task plugin routing, channel distribution) and answer `202` with a task id at once; a copy of the request is then run through the synchronous endpoint's own handler (`RelayTaskPluginEndpoint` → `Relay`) in the background, so reservation, retries and settlement are unchanged — the patch adds no billing code. Requests with `stream` set are rejected (parsed the same way as the synchronous endpoint).
+- `GET /v1/images/tasks/<task_id>`: read-only token check, visible only to the token that submitted the task, not rate limited, not billed. Task records live in Redis for 24 hours; a running task writes a heartbeat every minute and is reported as failed only after five minutes without one (its process is gone).
+- `GET /v1/images/files/<task_id>-<n>.<ext>`: generated images are stored in a local directory under the random task id and removed after 24 hours. Images returned as URLs are downloaded first, using New API's SSRF-protected client.
+- On a stop signal the process waits up to 6 seconds; a task that was already billed but is still storing its images is recorded as completed with the upstream's own result, and one still generating is recorded as failed and logged.
+- Environment: `APIFOO_ASYNC_IMAGE=true` enables it (off by default, identical to upstream); `APIFOO_ASYNC_IMAGE_DIR`, `APIFOO_ASYNC_IMAGE_PUBLIC_BASE`, `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT` (default 200), `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_PER_USER` (default 20), `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_MB` (default 1024). Requires Redis.
 
 ## 许可证 · License
 
