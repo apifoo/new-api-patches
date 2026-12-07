@@ -1,0 +1,203 @@
+diff --git a/relay/alpha_search_handler.go b/relay/alpha_search_handler.go
+index 73f285637..cc95dd93d 100644
+--- a/relay/alpha_search_handler.go
++++ b/relay/alpha_search_handler.go
+@@ -29,7 +29,8 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
+ 		constant.ChannelTypeAdvancedCustom:
+ 	default:
+ 		// Provider plugin channels serve the paths of their relay routes.
+-		if info.ApiType != constant.APITypeProviderPlugin {
++		// apifoo: OpenAI-type channels whose host is listed in APIFOO_ALPHA_SEARCH_HOSTS are allowed too.
++		if info.ApiType != constant.APITypeProviderPlugin && !apifooAlphaSearchAllowed(info) {
+ 			// Allow retry onto another channel that may support this endpoint.
+ 			return types.NewError(
+ 				errors.New("channel does not support /v1/alpha/search"),
+diff --git a/relay/apifoo_alpha_search.go b/relay/apifoo_alpha_search.go
+new file mode 100644
+index 000000000..e8f6826bd
+--- /dev/null
++++ b/relay/apifoo_alpha_search.go
+@@ -0,0 +1,45 @@
++package relay
++
++// apifoo-alpha-search：让「OpenAI 类型、地址在 APIFOO_ALPHA_SEARCH_HOSTS 名单里」的渠道也能转发
++// Codex 独立联网搜索 POST /v1/alpha/search。
++//
++// 官方只放行 Sub2API / NewAPI / Codex / 高级自定义类型的渠道（OpenAI 官方接口没有这个地址）。
++// api.foo 从 apikl.ai（Sub2API，自己支持 /v1/alpha/search）进货的渠道是 OpenAI 类型，改渠道类型会连带改变
++// 普通聊天的转发方式（思考档位后缀等），所以只在这里按地址放行。
++//
++// APIFOO_ALPHA_SEARCH_HOSTS：逗号分隔的上游域名，按域名后缀匹配（apikl.ai 也认 www.apikl.ai）。
++// 为空（默认）＝与官方完全一样。转发、计费都走官方 AlphaSearchHelper 原来的流程（原样转发、按一次 web_search_preview 收费）。
++
++import (
++	"net/url"
++	"os"
++	"strings"
++
++	"github.com/QuantumNous/new-api/constant"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++)
++
++func apifooAlphaSearchAllowed(info *relaycommon.RelayInfo) bool {
++	if info == nil || info.ChannelMeta == nil || info.ChannelType != constant.ChannelTypeOpenAI {
++		return false
++	}
++	return apifooHostInList(info.ChannelBaseUrl, os.Getenv("APIFOO_ALPHA_SEARCH_HOSTS"))
++}
++
++func apifooHostInList(baseURL, list string) bool {
++	u, err := url.Parse(strings.TrimSpace(baseURL))
++	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
++		return false
++	}
++	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
++	if host == "" {
++		return false
++	}
++	for _, h := range strings.Split(list, ",") {
++		h = strings.Trim(strings.ToLower(strings.TrimSpace(h)), ".")
++		if h != "" && (host == h || strings.HasSuffix(host, "."+h)) {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/relay/apifoo_alpha_search_test.go b/relay/apifoo_alpha_search_test.go
+new file mode 100644
+index 000000000..eec7aa2d8
+--- /dev/null
++++ b/relay/apifoo_alpha_search_test.go
+@@ -0,0 +1,132 @@
++package relay
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/pkg/billingexpr"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/QuantumNous/new-api/relay/helper"
++	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/QuantumNous/new-api/service"
++	"github.com/QuantumNous/new-api/setting/ratio_setting"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestApifooHostInList(t *testing.T) {
++	cases := []struct {
++		base, list string
++		want       bool
++	}{
++		{"https://apikl.ai", "apikl.ai", true},
++		{"https://apikl.ai/", "apikl.ai", true},
++		{"https://www.apikl.ai", "apikl.ai", true},
++		{"https://APIKL.AI.", " apikl.ai ", true},
++		{"https://apikl.ai:8443/v1", "apikl.ai", true},
++		{"https://notapikl.ai", "apikl.ai", false},
++		{"https://apikl.ai.evil.com", "apikl.ai", false},
++		{"https://apikl.ai", "", false},
++		{"https://apikl.ai", ",", false},
++		{"", "apikl.ai", false},
++		{"apikl.ai", "apikl.ai", false},
++		{"ftp://apikl.ai", "apikl.ai", false},
++		{"https://api.openai.com", "apikl.ai,api.foo", false},
++		{"http://127.0.0.1:3000", "127.0.0.1", true},
++	}
++	for _, c := range cases {
++		assert.Equal(t, c.want, apifooHostInList(c.base, c.list), "%q in %q", c.base, c.list)
++	}
++}
++
++// OpenAI 类型渠道：名单为空＝官方行为（拒绝、不碰上游）；地址在名单里＝原样转发到 <base>/v1/alpha/search，按一次 web_search_preview 收费；
++// 不在名单里照样拒绝；上游报错原样回、不收费。Sub2API 类型照官方放行（名单不影响）。
++func TestApifooAlphaSearchOpenAIChannel(t *testing.T) {
++	service.InitHttpClient()
++	gin.SetMode(gin.TestMode)
++	batch, logConsume := common.BatchUpdateEnabled, common.LogConsumeEnabled
++	common.BatchUpdateEnabled, common.LogConsumeEnabled = true, false
++	t.Cleanup(func() { common.BatchUpdateEnabled, common.LogConsumeEnabled = batch, logConsume })
++	savedRatios := ratio_setting.ModelRatio2JSONString()
++	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios)) })
++	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-5.1":0.625}`))
++
++	const body = `{"model":"gpt-5.1","commands":{"search_query":[{"q":"weather"}]},"future_field":{"nested":true}}`
++	const ok = `{"results":[{"title":"Weather","url":"https://example.com/"}]}`
++	tests := []struct {
++		name, hosts, response string
++		channelType, status   int
++		allowed               bool
++	}{
++		{name: "OpenAI 类型、没配名单＝官方行为", hosts: "", channelType: constant.ChannelTypeOpenAI},
++		{name: "OpenAI 类型、地址不在名单", hosts: "apikl.ai", channelType: constant.ChannelTypeOpenAI},
++		{name: "OpenAI 类型、地址在名单", hosts: "apikl.ai,127.0.0.1", response: ok, channelType: constant.ChannelTypeOpenAI, status: http.StatusOK, allowed: true},
++		{name: "OpenAI 类型、上游报错不收费", hosts: "127.0.0.1", response: `{"error":{"message":"busy","type":"server_error"}}`,
++			channelType: constant.ChannelTypeOpenAI, status: http.StatusServiceUnavailable, allowed: true},
++		{name: "Sub2API 类型照官方放行", hosts: "", response: ok, channelType: constant.ChannelTypeSub2API, status: http.StatusOK, allowed: true},
++		{name: "别的类型不受名单影响", hosts: "127.0.0.1", channelType: constant.ChannelTypeAnthropic},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Setenv("APIFOO_ALPHA_SEARCH_HOSTS", tc.hosts)
++			var gotPath, gotAuth string
++			var gotBody []byte
++			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
++				gotBody, _ = io.ReadAll(r.Body)
++				w.Header().Set("Content-Type", "application/json")
++				w.WriteHeader(tc.status)
++				_, _ = io.WriteString(w, tc.response)
++			}))
++			t.Cleanup(upstream.Close)
++			recorder := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(recorder)
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(body))
++			c.Request.Header.Set("Content-Type", "application/json")
++			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-5.1")
++			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
++			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
++			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channelType)
++			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
++			common.SetContextKey(c, constant.ContextKeyChannelKey, "sk-test")
++
++			request, err := helper.GetAndValidateRequest(c, types.RelayFormatOpenAIAlphaSearch)
++			require.NoError(t, err)
++			info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAIAlphaSearch, request, nil)
++			require.NoError(t, err)
++			info.BillingRequestInput = &billingexpr.RequestInput{Body: []byte(body)}
++			_, err = helper.ModelPriceHelper(c, info, 0, request.GetTokenCountMeta())
++			require.NoError(t, err)
++			settlement := &recordedSettlement{}
++			info.Billing = settlement
++
++			apiErr := AlphaSearchHelper(c, info)
++			if !tc.allowed {
++				require.NotNil(t, apiErr)
++				assert.Contains(t, apiErr.Error(), "does not support /v1/alpha/search")
++				assert.Empty(t, gotPath, "被拒的不能碰上游")
++				assert.Empty(t, settlement.settled)
++				return
++			}
++			assert.Equal(t, "/v1/alpha/search", gotPath)
++			assert.Equal(t, "Bearer sk-test", gotAuth)
++			assert.JSONEq(t, body, string(gotBody))
++			if tc.status != http.StatusOK {
++				require.NotNil(t, apiErr)
++				assert.Equal(t, tc.status, apiErr.StatusCode)
++				assert.Empty(t, settlement.settled, "上游报错不收费")
++				return
++			}
++			require.Nil(t, apiErr)
++			assert.Equal(t, http.StatusOK, recorder.Code)
++			assert.Equal(t, ok, recorder.Body.String())
++			assert.Equal(t, []int{5000}, settlement.settled, "按一次 web_search_preview：$10/千次 × 分组倍率 1 × 500000")
++		})
++	}
++}

@@ -18,6 +18,7 @@ cd new-api
 git apply ../apifoo-drain.patch
 git apply ../apifoo-group-price.patch
 git apply ../apifoo-async-image.patch
+git apply ../apifoo-alpha-search.patch
 printf '%s' "<version>" > VERSION
 docker build -t new-api-patched .
 ```
@@ -73,6 +74,22 @@ Async image generation for `/v1/images/generations` and `/v1/images/edits`, with
 - `GET /v1/images/files/<task_id>-<n>.<ext>`: generated images are stored in a local directory under the random task id and removed after 24 hours. Images returned as URLs are downloaded first, using New API's SSRF-protected client.
 - On a stop signal the process waits up to 6 seconds; a task that was already billed but is still storing its images is recorded as completed with the upstream's own result, and one still generating is recorded as failed and logged.
 - Environment: `APIFOO_ASYNC_IMAGE=true` enables it (off by default, identical to upstream); `APIFOO_ASYNC_IMAGE_DIR`, `APIFOO_ASYNC_IMAGE_PUBLIC_BASE`, `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT` (default 200), `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_PER_USER` (default 20), `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_MB` (default 1024). Requires Redis.
+
+### apifoo-alpha-search.patch
+
+Codex 联网搜索：让地址在名单里的 OpenAI 类型渠道也能转发 `POST /v1/alpha/search`。
+
+- 官方只让 Sub2API / NewAPI / Codex / 高级自定义类型的渠道转发这个地址；api.foo 从上游中转站进货的渠道是 OpenAI 类型，改渠道类型会连带改变普通聊天的转发方式，所以只在联网搜索入口按地址放行。
+- 新配置 `APIFOO_ALPHA_SEARCH_HOSTS`：逗号分隔的上游域名（按域名后缀匹配）。为空（默认）时与官方完全一样。
+- 放行后的转发和计费都是官方原来的流程：原样转发到 `<渠道地址>/v1/alpha/search`，成功按一次 `web_search_preview` 计费，上游报错不计费。
+- 改动：新文件 `relay/apifoo_alpha_search.go`（另加测试），`relay/alpha_search_handler.go` 入口多一个判断。
+
+Codex web search: lets OpenAI-type channels whose host is listed also relay `POST /v1/alpha/search`.
+
+- Upstream only allows Sub2API / NewAPI / Codex / Advanced Custom channels on this path. api.foo's channels to its upstream relay are OpenAI-type, and changing their type would also change how ordinary chat requests are relayed, so the path is allowed by host instead.
+- New option `APIFOO_ALPHA_SEARCH_HOSTS`: comma-separated upstream host suffixes. Empty (the default) means upstream behavior.
+- Relaying and billing are upstream's own: the body is forwarded as-is to `<channel base>/v1/alpha/search`, a success bills one `web_search_preview` call, and an upstream error bills nothing.
+- Changes: new file `relay/apifoo_alpha_search.go` (plus a test); one extra check at the entry of `relay/alpha_search_handler.go`.
 
 ## 许可证 · License
 
