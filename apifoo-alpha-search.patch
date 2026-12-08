@@ -1,3 +1,17 @@
+From 064a25da1c7bec1308e0ee018e7886c97f4db365 Mon Sep 17 00:00:00 2001
+From: apifoo <ops@api.foo>
+Date: Wed, 9 Dec 2026 06:38:58 +0800
+Subject: [PATCH] apifoo-alpha-search: allow /v1/alpha/search on OpenAI-type
+ channels whose host is in APIFOO_ALPHA_SEARCH_HOSTS
+
+---
+ relay/alpha_search_handler.go     |   3 +-
+ relay/apifoo_alpha_search.go      |  45 ++++++++++
+ relay/apifoo_alpha_search_test.go | 132 ++++++++++++++++++++++++++++++
+ 3 files changed, 179 insertions(+), 1 deletion(-)
+ create mode 100644 relay/apifoo_alpha_search.go
+ create mode 100644 relay/apifoo_alpha_search_test.go
+
 diff --git a/relay/alpha_search_handler.go b/relay/alpha_search_handler.go
 index 73f285637..cc95dd93d 100644
 --- a/relay/alpha_search_handler.go
@@ -14,7 +28,7 @@ index 73f285637..cc95dd93d 100644
  				errors.New("channel does not support /v1/alpha/search"),
 diff --git a/relay/apifoo_alpha_search.go b/relay/apifoo_alpha_search.go
 new file mode 100644
-index 000000000..e8f6826bd
+index 000000000..186cd8098
 --- /dev/null
 +++ b/relay/apifoo_alpha_search.go
 @@ -0,0 +1,45 @@
@@ -24,10 +38,10 @@ index 000000000..e8f6826bd
 +// Codex 独立联网搜索 POST /v1/alpha/search。
 +//
 +// 官方只放行 Sub2API / NewAPI / Codex / 高级自定义类型的渠道（OpenAI 官方接口没有这个地址）。
-+// api.foo 从 apikl.ai（Sub2API，自己支持 /v1/alpha/search）进货的渠道是 OpenAI 类型，改渠道类型会连带改变
++// 从上游中转站（Sub2API 类，自己支持 /v1/alpha/search）接入、但建成 OpenAI 类型的渠道，改渠道类型会连带改变
 +// 普通聊天的转发方式（思考档位后缀等），所以只在这里按地址放行。
 +//
-+// APIFOO_ALPHA_SEARCH_HOSTS：逗号分隔的上游域名，按域名后缀匹配（apikl.ai 也认 www.apikl.ai）。
++// APIFOO_ALPHA_SEARCH_HOSTS：逗号分隔的上游域名，按域名后缀匹配（relay-a.example 也认 www.relay-a.example）。
 +// 为空（默认）＝与官方完全一样。转发、计费都走官方 AlphaSearchHelper 原来的流程（原样转发、按一次 web_search_preview 收费）。
 +
 +import (
@@ -65,7 +79,7 @@ index 000000000..e8f6826bd
 +}
 diff --git a/relay/apifoo_alpha_search_test.go b/relay/apifoo_alpha_search_test.go
 new file mode 100644
-index 000000000..eec7aa2d8
+index 000000000..8654707ef
 --- /dev/null
 +++ b/relay/apifoo_alpha_search_test.go
 @@ -0,0 +1,132 @@
@@ -96,19 +110,19 @@ index 000000000..eec7aa2d8
 +		base, list string
 +		want       bool
 +	}{
-+		{"https://apikl.ai", "apikl.ai", true},
-+		{"https://apikl.ai/", "apikl.ai", true},
-+		{"https://www.apikl.ai", "apikl.ai", true},
-+		{"https://APIKL.AI.", " apikl.ai ", true},
-+		{"https://apikl.ai:8443/v1", "apikl.ai", true},
-+		{"https://notapikl.ai", "apikl.ai", false},
-+		{"https://apikl.ai.evil.com", "apikl.ai", false},
-+		{"https://apikl.ai", "", false},
-+		{"https://apikl.ai", ",", false},
-+		{"", "apikl.ai", false},
-+		{"apikl.ai", "apikl.ai", false},
-+		{"ftp://apikl.ai", "apikl.ai", false},
-+		{"https://api.openai.com", "apikl.ai,api.foo", false},
++		{"https://relay-a.example", "relay-a.example", true},
++		{"https://relay-a.example/", "relay-a.example", true},
++		{"https://www.relay-a.example", "relay-a.example", true},
++		{"https://RELAY-A.EXAMPLE.", " relay-a.example ", true},
++		{"https://relay-a.example:8443/v1", "relay-a.example", true},
++		{"https://notrelay-a.example", "relay-a.example", false},
++		{"https://relay-a.example.evil.com", "relay-a.example", false},
++		{"https://relay-a.example", "", false},
++		{"https://relay-a.example", ",", false},
++		{"", "relay-a.example", false},
++		{"relay-a.example", "relay-a.example", false},
++		{"ftp://relay-a.example", "relay-a.example", false},
++		{"https://api.openai.com", "relay-a.example,api.foo", false},
 +		{"http://127.0.0.1:3000", "127.0.0.1", true},
 +	}
 +	for _, c := range cases {
@@ -136,8 +150,8 @@ index 000000000..eec7aa2d8
 +		allowed               bool
 +	}{
 +		{name: "OpenAI 类型、没配名单＝官方行为", hosts: "", channelType: constant.ChannelTypeOpenAI},
-+		{name: "OpenAI 类型、地址不在名单", hosts: "apikl.ai", channelType: constant.ChannelTypeOpenAI},
-+		{name: "OpenAI 类型、地址在名单", hosts: "apikl.ai,127.0.0.1", response: ok, channelType: constant.ChannelTypeOpenAI, status: http.StatusOK, allowed: true},
++		{name: "OpenAI 类型、地址不在名单", hosts: "relay-a.example", channelType: constant.ChannelTypeOpenAI},
++		{name: "OpenAI 类型、地址在名单", hosts: "relay-a.example,127.0.0.1", response: ok, channelType: constant.ChannelTypeOpenAI, status: http.StatusOK, allowed: true},
 +		{name: "OpenAI 类型、上游报错不收费", hosts: "127.0.0.1", response: `{"error":{"message":"busy","type":"server_error"}}`,
 +			channelType: constant.ChannelTypeOpenAI, status: http.StatusServiceUnavailable, allowed: true},
 +		{name: "Sub2API 类型照官方放行", hosts: "", response: ok, channelType: constant.ChannelTypeSub2API, status: http.StatusOK, allowed: true},
@@ -201,3 +215,6 @@ index 000000000..eec7aa2d8
 +		})
 +	}
 +}
+-- 
+2.53.0
+

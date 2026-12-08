@@ -1,6 +1,6 @@
-From 73c77151ae70ac20d679c50b1377ad7f493a5a45 Mon Sep 17 00:00:00 2001
+From 724750ff717fd9c4a132e9ed5d4a1f7f8be48c68 Mon Sep 17 00:00:00 2001
 From: apifoo <ops@api.foo>
-Date: Tue, 1 Dec 2026 19:50:14 +0800
+Date: Wed, 9 Dec 2026 06:38:58 +0800
 Subject: [PATCH] =?UTF-8?q?apifoo-drain:=20=E5=AE=A2=E6=88=B7=E6=96=AD?=
  =?UTF-8?q?=E5=BC=80=E5=90=8E=E8=AF=BB=E5=AE=8C=E4=B8=8A=E6=B8=B8=E5=86=8D?=
  =?UTF-8?q?=E6=8C=89=E7=9C=9F=E5=AE=9E=E7=94=A8=E9=87=8F=E8=AE=A1=E8=B4=B9?=
@@ -10,13 +10,191 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-12-02 修：写客户失败转入续读时也受 30 分钟上限；续读日志挪到协程全部退出后（消除竞态）；同一请求重试再进来时用第一次记下的客户连接认断开、沿用已断开的写入器。
+12-09: StreamResult.Stop/Error treat a typed-nil *types.NewAPIError as no
+error. Stream handlers stop with their (intentionally nil) error variable,
+e.g. the Claude -> Responses handler after delivering response.failed when
+the upstream fails mid-stream; that nil pointer used to panic the data
+handler goroutine.
 ---
- relay/helper/stream_scanner.go            | 180 ++++++++++-
- relay/helper/stream_scanner_drain_test.go | 345 ++++++++++++++++++++++
- 2 files changed, 515 insertions(+), 10 deletions(-)
+ .../claude/apifoo_responses_failed_test.go    |  69 ++++
+ relay/helper/apifoo_nil_error.go              |  19 +
+ relay/helper/apifoo_nil_error_test.go         |  41 +++
+ relay/helper/stream_result.go                 |   2 +
+ relay/helper/stream_scanner.go                | 180 ++++++++-
+ relay/helper/stream_scanner_drain_test.go     | 345 ++++++++++++++++++
+ 6 files changed, 646 insertions(+), 10 deletions(-)
+ create mode 100644 relay/channel/claude/apifoo_responses_failed_test.go
+ create mode 100644 relay/helper/apifoo_nil_error.go
+ create mode 100644 relay/helper/apifoo_nil_error_test.go
  create mode 100644 relay/helper/stream_scanner_drain_test.go
 
+diff --git a/relay/channel/claude/apifoo_responses_failed_test.go b/relay/channel/claude/apifoo_responses_failed_test.go
+new file mode 100644
+index 000000000..d8ec7686c
+--- /dev/null
++++ b/relay/channel/claude/apifoo_responses_failed_test.go
+@@ -0,0 +1,69 @@
++package claude
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/QuantumNous/new-api/constant"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	relayconstant "github.com/QuantumNous/new-api/relay/constant"
++	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// apifoo patch: a Claude upstream that fails mid-stream (error event, or a hosted
++// web_search error result) on a /v1/responses request used to end in
++// "data handler goroutine panic" — the handler delivered response.failed and then
++// stopped with its typed-nil *types.NewAPIError. The upstream body stays open so the
++// end reason is decided by the handler, not by EOF.
++func TestApifooClaudeResponsesFailedStreamNoPanic(t *testing.T) {
++	prev := constant.StreamingTimeout
++	constant.StreamingTimeout = 30
++	t.Cleanup(func() { constant.StreamingTimeout = prev })
++	gin.SetMode(gin.TestMode)
++
++	start := `{"type":"message_start","message":{"id":"msg_1","type":"message","model":"claude-x","role":"assistant","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}`
++	cases := map[string][]string{
++		"error event": {start,
++			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
++			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`,
++			`{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`},
++		"web_search error result": {start,
++			`{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}`,
++			`{"type":"content_block_stop","index":0}`,
++			`{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}}}`},
++	}
++	for name, events := range cases {
++		t.Run(name, func(t *testing.T) {
++			pr, pw := io.Pipe()
++			go func() {
++				for _, e := range events {
++					_, _ = io.WriteString(pw, "data: "+e+"\n\n")
++				}
++				time.Sleep(300 * time.Millisecond) // keep the upstream open: no EOF before the handler decides
++				_ = pw.Close()
++			}()
++			rec := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(rec)
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
++			info := &relaycommon.RelayInfo{
++				OriginModelName: "claude-x", RelayFormat: types.RelayFormatOpenAIResponses, RelayMode: relayconstant.RelayModeResponses,
++				IsStream: true, DisablePing: true, StartTime: time.Now(),
++				ChannelMeta:         &relaycommon.ChannelMeta{UpstreamModelName: "claude-x"},
++				ThinkingContentInfo: relaycommon.ThinkingContentInfo{IsFirstThinkingContent: true},
++			}
++			_, apiErr := ClaudeResponsesStreamHandler(c, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: pr}, info)
++			require.Nil(t, apiErr)
++			require.NotNil(t, info.StreamStatus)
++			assert.NotEqual(t, relaycommon.StreamEndReasonPanic, info.StreamStatus.EndReason, "end_error=%v", info.StreamStatus.EndError)
++			assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.EndReason)
++			assert.True(t, strings.Contains(rec.Body.String(), "response.failed"), "client must get response.failed")
++		})
++	}
++}
+diff --git a/relay/helper/apifoo_nil_error.go b/relay/helper/apifoo_nil_error.go
+new file mode 100644
+index 000000000..dfe5a05e3
+--- /dev/null
++++ b/relay/helper/apifoo_nil_error.go
+@@ -0,0 +1,19 @@
++package helper
++
++import "github.com/QuantumNous/new-api/relaykit/types"
++
++// apifooNilAPIError (apifoo patch): typed-nil *types.NewAPIError means "stop without an error".
++//
++// Stream handlers keep their error in a *types.NewAPIError variable and call
++// sr.Stop(streamErr) even when it is nil on purpose — e.g. the Claude -> Responses
++// handler after its response.failed event was already delivered (relay_responses.go:
++// "A nil streamErr here is intentional"). Passed as `error`, that nil pointer is a
++// non-nil interface, errors.As then yields a nil *NewAPIError and MarkFailed
++// dereferences it: "data handler goroutine panic: nil pointer dereference".
++// Seen on api.foo when a Claude upstream sent a web_search error result mid-stream.
++func apifooNilAPIError(err error) error {
++	if apiErr, ok := err.(*types.NewAPIError); ok && apiErr == nil {
++		return nil
++	}
++	return err
++}
+diff --git a/relay/helper/apifoo_nil_error_test.go b/relay/helper/apifoo_nil_error_test.go
+new file mode 100644
+index 000000000..15aaca56d
+--- /dev/null
++++ b/relay/helper/apifoo_nil_error_test.go
+@@ -0,0 +1,41 @@
++package helper
++
++import (
++	"errors"
++	"net/http"
++	"testing"
++
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// A handler that stops with its (nil) *types.NewAPIError variable must not panic.
++func TestApifooNilAPIError_StopWithTypedNil(t *testing.T) {
++	status := relaycommon.NewStreamStatus()
++	sr := newStreamResult(status)
++	var streamErr *types.NewAPIError
++	require.NotPanics(t, func() { sr.Stop(streamErr) })
++	assert.True(t, sr.IsStopped())
++	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, status.EndReason)
++	assert.Nil(t, status.EndError)
++	assert.Equal(t, 0, status.ErrorCount)
++
++	require.NotPanics(t, func() { newStreamResult(relaycommon.NewStreamStatus()).Error(streamErr) })
++}
++
++// Real errors are still recorded exactly as before.
++func TestApifooNilAPIError_RealErrorsUnchanged(t *testing.T) {
++	status := relaycommon.NewStreamStatus()
++	sr := newStreamResult(status)
++	apiErr := types.NewOpenAIError(errors.New("boom"), types.ErrorCodeBadResponse, http.StatusInternalServerError)
++	sr.Stop(apiErr)
++	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, status.EndReason)
++	assert.Equal(t, apiErr, status.EndError)
++	assert.Equal(t, 1, status.ErrorCount)
++
++	plain := errors.New("plain")
++	assert.Equal(t, plain, apifooNilAPIError(plain))
++	assert.Nil(t, apifooNilAPIError(nil))
++}
+diff --git a/relay/helper/stream_result.go b/relay/helper/stream_result.go
+index 4657ca1f8..0fc4d0253 100644
+--- a/relay/helper/stream_result.go
++++ b/relay/helper/stream_result.go
+@@ -23,6 +23,7 @@ func newStreamResult(status *relaycommon.StreamStatus) *StreamResult {
+ // Error records a soft error. The stream continues processing.
+ // Can be called multiple times per chunk.
+ func (r *StreamResult) Error(err error) {
++	err = apifooNilAPIError(err) // apifoo patch: typed-nil *NewAPIError is no error
+ 	if err == nil {
+ 		return
+ 	}
+@@ -35,6 +36,7 @@ func (r *StreamResult) Error(err error) {
+ 
+ // Stop records a fatal error and marks the stream to stop after this chunk.
+ func (r *StreamResult) Stop(err error) {
++	err = apifooNilAPIError(err) // apifoo patch: typed-nil *NewAPIError is no error
+ 	r.Error(err)
+ 	r.status.SetEndReason(relaycommon.StreamEndReasonHandlerStop, err)
+ 	r.stopped = true
 diff --git a/relay/helper/stream_scanner.go b/relay/helper/stream_scanner.go
 index 61ef672e0..f02370467 100644
 --- a/relay/helper/stream_scanner.go

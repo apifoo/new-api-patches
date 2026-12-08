@@ -1,26 +1,30 @@
-From 1a0fc009be81416cd3556d62900d0a0ea9a97f49 Mon Sep 17 00:00:00 2001
-From: apifoo <noreply@api.foo>
-Date: Thu, 3 Dec 2026 23:57:14 +0800
+From 27f45af63c4dd53f1d5d7a5d7003b0ea15e116b8 Mon Sep 17 00:00:00 2001
+From: apifoo <ops@api.foo>
+Date: Wed, 9 Dec 2026 06:38:58 +0800
 Subject: [PATCH] apifoo-async-image: async image tasks (POST
  /v1/images/{generations,edits}/async, GET /v1/images/tasks/:id, GET
  /v1/images/files/:name)
 
+12-09: retry the final record save; a panic after billing keeps the billed
+response; a 2xx carrying only an error fails the task; tasks running past
+60 minutes stop refreshing and are reported as timed out; the timeout check
+uses the task's own context; billed-but-failed tasks are logged.
 ---
- controller/apifoo_async_image.go      | 947 ++++++++++++++++++++++++++
- controller/apifoo_async_image_test.go | 577 ++++++++++++++++
- main.go                               |   9 +
- router/relay-router.go                |   9 +
- router/task-plugin-protocol-router.go |  19 +
- 5 files changed, 1561 insertions(+)
+ controller/apifoo_async_image.go      | 1021 +++++++++++++++++++++++++
+ controller/apifoo_async_image_test.go |  663 ++++++++++++++++
+ main.go                               |    9 +
+ router/relay-router.go                |    9 +
+ router/task-plugin-protocol-router.go |   19 +
+ 5 files changed, 1721 insertions(+)
  create mode 100644 controller/apifoo_async_image.go
  create mode 100644 controller/apifoo_async_image_test.go
 
 diff --git a/controller/apifoo_async_image.go b/controller/apifoo_async_image.go
 new file mode 100644
-index 000000000..6b7a31683
+index 000000000..6e80f90cd
 --- /dev/null
 +++ b/controller/apifoo_async_image.go
-@@ -0,0 +1,947 @@
+@@ -0,0 +1,1021 @@
 +package controller
 +
 +// apifoo async image tasks (api.foo patch apifoo-async-image).
@@ -89,8 +93,12 @@ index 000000000..6b7a31683
 +	// A running task refreshes its record this often; a record still
 +	// "processing" whose last sign of life is older than apifooAsyncImageStaleAfter
 +	// belongs to a process that is gone (restart) and is reported as failed.
-+	apifooAsyncImageHeartbeat    = time.Minute
-+	apifooAsyncImageStaleAfter   = 5 * time.Minute
++	apifooAsyncImageHeartbeat  = time.Minute
++	apifooAsyncImageStaleAfter = 5 * time.Minute
++	// A task still running this long after it was submitted (an upstream that
++	// answered and then went silent) stops refreshing its record, so a poll
++	// reports it as failed instead of "processing" forever.
++	apifooAsyncImageMaxLife      = 60 * time.Minute
 +	apifooAsyncImageShutdownWait = 6 * time.Second
 +	apifooAsyncImageFileKeep     = apifooAsyncImageTTL + time.Hour
 +	apifooAsyncImageMaxDownload  = 64 << 20
@@ -112,6 +120,8 @@ index 000000000..6b7a31683
 +		RelayTaskPluginEndpoint(c, func(c *gin.Context) { Relay(c, types.RelayFormatOpenAIImage) })
 +	}
 +	apifooAsyncImageNow = time.Now
++	// First pause between attempts to save a finished task (doubles each time).
++	apifooAsyncImageSaveBackoff = 500 * time.Millisecond
 +	// nil = New API's SSRF-protected client (service.GetSSRFProtectedHTTPClient).
 +	apifooAsyncImageHTTP *http.Client
 +)
@@ -454,15 +464,26 @@ index 000000000..6b7a31683
 +	defer func() {
 +		if recovered := recover(); recovered != nil {
 +			logger.LogError(taskCtx, fmt.Sprintf("apifoo async image: task %s panicked: %v", rec.ID, recovered))
++			task.mu.Lock()
++			billed := task.billed
++			task.mu.Unlock()
++			if billed != nil {
++				// Billed before the panic: hand back what was paid for, as at shutdown.
++				apifooAsyncImageFinish(task, apifooAsyncImageStatusCompleted, http.StatusOK, billed, nil, apifooAsyncImageFirstURL(billed))
++				return
++			}
 +			apifooAsyncImageFinish(task, apifooAsyncImageStatusFailed, http.StatusInternalServerError, nil,
 +				apifooAsyncImageErrorJSON("api_error", "image generation task failed"), "")
 +		}
 +	}()
 +
++	// The relay may swap taskCtx.Request (the drain patch gives a streamed
++	// relay a context that is never cancelled); judge the timeout on our own.
++	execCtx := taskCtx.Request.Context()
 +	apifooAsyncImageRelay(taskCtx)
 +
 +	body := bytes.TrimSpace(recorder.Body.Bytes())
-+	if err := taskCtx.Request.Context().Err(); err != nil && len(body) == 0 {
++	if err := execCtx.Err(); err != nil && len(body) == 0 {
 +		apifooAsyncImageFinish(task, apifooAsyncImageStatusFailed, http.StatusGatewayTimeout, nil,
 +			apifooAsyncImageErrorJSON("timeout_error", "image generation task timed out"), "")
 +		return
@@ -481,14 +502,23 @@ index 000000000..6b7a31683
 +		// rebuild an ordinary Images response from the completed events.
 +		converted, convErr := apifooAsyncImageFromStream(body)
 +		if convErr != nil {
++			apifooAsyncImageLogBilledFailure(task, "the image stream had no completed image")
 +			apifooAsyncImageFinish(task, apifooAsyncImageStatusFailed, http.StatusBadGateway, nil, convErr, "")
 +			return
 +		}
 +		body = converted
 +	}
 +	if len(body) == 0 || !json.Valid(body) {
++		apifooAsyncImageLogBilledFailure(task, "the response was not valid JSON")
 +		apifooAsyncImageFinish(task, apifooAsyncImageStatusFailed, http.StatusBadGateway, nil,
 +			apifooAsyncImageErrorJSON("api_error", "upstream returned an invalid image response"), "")
++		return
++	}
++	if apifooAsyncImageErrorOnly(body) {
++		// A 2xx carrying only an error (upstream answered 200 with an error body,
++		// or a status code mapping turned the error into 200): the relay refunded
++		// it, so the task failed — clients usually look at status only.
++		apifooAsyncImageFinish(task, apifooAsyncImageStatusFailed, http.StatusBadGateway, nil, apifooAsyncImageExtractError(body), "")
 +		return
 +	}
 +	task.mu.Lock()
@@ -509,13 +539,22 @@ index 000000000..6b7a31683
 +func apifooAsyncImageBeat(task *apifooAsyncImageTask, stop <-chan struct{}) {
 +	ticker := time.NewTicker(apifooAsyncImageHeartbeat)
 +	defer ticker.Stop()
++	stuckLogged := false
 +	for {
 +		select {
 +		case <-stop:
 +			return
 +		case <-ticker.C:
 +			task.mu.Lock()
-+			if !task.done && task.rec.Status == apifooAsyncImageStatusProcessing {
++			if !task.done && task.rec.Status == apifooAsyncImageStatusProcessing &&
++				apifooAsyncImageNow().UTC().Unix()-task.rec.CreatedAt > int64(apifooAsyncImageMaxLife/time.Second) {
++				// Past its maximum life: stop refreshing so polls report it as failed.
++				// A real result that still arrives later overwrites that.
++				if !stuckLogged {
++					stuckLogged = true
++					common.SysLog(fmt.Sprintf("apifoo async image: task %s (user %d, token %d) still running after %s; reported as failed from now on", task.rec.ID, task.rec.UserID, task.rec.TokenID, apifooAsyncImageMaxLife))
++				}
++			} else if !task.done && task.rec.Status == apifooAsyncImageStatusProcessing {
 +				task.rec.HeartbeatAt = apifooAsyncImageNow().UTC().Unix()
 +				if err := apifooAsyncImageStoreSave(task.rec); err != nil {
 +					common.SysLog(fmt.Sprintf("apifoo async image: task %s: heartbeat save failed: %v", task.rec.ID, err))
@@ -528,7 +567,6 @@ index 000000000..6b7a31683
 +
 +func apifooAsyncImageFinish(task *apifooAsyncImageTask, status string, httpStatus int, result, taskErr json.RawMessage, imageURL string) {
 +	task.mu.Lock()
-+	defer task.mu.Unlock()
 +	rec := task.rec
 +	now := apifooAsyncImageNow().UTC()
 +	completed := now.Unix()
@@ -540,9 +578,22 @@ index 000000000..6b7a31683
 +	rec.CompletedAt = &completed
 +	rec.ExpiresAt = now.Add(apifooAsyncImageTTL).Unix()
 +	task.done = true
-+	if err := apifooAsyncImageStoreSave(rec); err != nil {
-+		common.SysLog(fmt.Sprintf("apifoo async image: task %s: save result failed: %v", rec.ID, err))
++	task.mu.Unlock()
++	// Once done nothing else writes the record (heartbeat and shutdown skip done
++	// tasks), so it is saved outside the lock. A lost final save would leave the
++	// record "processing" and polls would report a billed task as failed, so retry.
++	var err error
++	for attempt, wait := 1, apifooAsyncImageSaveBackoff; ; attempt, wait = attempt+1, wait*2 {
++		if err = apifooAsyncImageStoreSave(rec); err == nil {
++			return
++		}
++		if attempt == 4 {
++			break
++		}
++		time.Sleep(wait)
 +	}
++	common.SysLog(fmt.Sprintf("apifoo async image: task %s (user %d, token %d): save result failed after 4 tries: %v; result status %s, image %s — the client will see the task as failed",
++		rec.ID, rec.UserID, rec.TokenID, err, status, imageURL))
 +}
 +
 +// ApifooAsyncImageShutdown is called when the process is asked to stop. New
@@ -619,6 +670,28 @@ index 000000000..6b7a31683
 +		}
 +	}
 +	return ""
++}
++
++// apifooAsyncImageLogBilledFailure logs a task recorded as failed although the
++// relay answered 2xx, so it may have been billed (support can find it by user,
++// token and task id).
++func apifooAsyncImageLogBilledFailure(task *apifooAsyncImageTask, reason string) {
++	common.SysLog(fmt.Sprintf("apifoo async image: task %s (user %d, token %d) failed after the relay answered 2xx (%s); it may have been billed — check its consume log",
++		task.rec.ID, task.rec.UserID, task.rec.TokenID, reason))
++}
++
++// apifooAsyncImageErrorOnly reports a response that carries an error and no
++// image at all.
++func apifooAsyncImageErrorOnly(body []byte) bool {
++	var envelope struct {
++		Data  []json.RawMessage `json:"data"`
++		Error json.RawMessage   `json:"error"`
++	}
++	if json.Unmarshal(body, &envelope) != nil {
++		return false
++	}
++	e := bytes.TrimSpace(envelope.Error)
++	return len(envelope.Data) == 0 && len(e) > 0 && !bytes.Equal(e, []byte("null"))
 +}
 +
 +// ApifooAsyncImageShutdownWait is the default wait passed by main.
@@ -895,8 +968,13 @@ index 000000000..6b7a31683
 +	if rec.Status == apifooAsyncImageStatusProcessing &&
 +		apifooAsyncImageNow().Unix()-lastSeen > int64(apifooAsyncImageStaleAfter/time.Second) {
 +		rec.Status = apifooAsyncImageStatusFailed
-+		rec.HTTPStatus = http.StatusServiceUnavailable
-+		rec.Error = apifooAsyncImageErrorJSON("api_error", "the server restarted while this task was running; please submit it again")
++		if lastSeen-rec.CreatedAt >= int64(apifooAsyncImageMaxLife/time.Second)-int64(apifooAsyncImageHeartbeat/time.Second) {
++			rec.HTTPStatus = http.StatusGatewayTimeout
++			rec.Error = apifooAsyncImageErrorJSON("timeout_error", "the upstream did not finish this image within 60 minutes; please submit it again")
++		} else {
++			rec.HTTPStatus = http.StatusServiceUnavailable
++			rec.Error = apifooAsyncImageErrorJSON("api_error", "the server restarted while this task was running; please submit it again")
++		}
 +	}
 +	c.Header("Cache-Control", "no-store")
 +	if rec.Status == apifooAsyncImageStatusProcessing {
@@ -970,16 +1048,17 @@ index 000000000..6b7a31683
 +}
 diff --git a/controller/apifoo_async_image_test.go b/controller/apifoo_async_image_test.go
 new file mode 100644
-index 000000000..137ac68b9
+index 000000000..d021146e7
 --- /dev/null
 +++ b/controller/apifoo_async_image_test.go
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,663 @@
 +package controller
 +
 +import (
 +	"bytes"
 +	"encoding/base64"
 +	"encoding/json"
++	"errors"
 +	"image"
 +	"image/color"
 +	"image/png"
@@ -1549,6 +1628,91 @@ index 000000000..137ac68b9
 +	rec := env.wait(t, id)
 +	if rec.Status != apifooAsyncImageStatusCompleted || rec.ImageURL != "https://img.example/v1/images/files/"+id+"-0.png" {
 +		t.Fatalf("record: %+v error=%s", rec, rec.Error)
++	}
++}
++
++// 12-09 review: a lost final save is retried, so a billed task is not reported
++// as failed ("server restarted") five minutes later.
++func TestApifooAsyncImage_FinishRetriesSave(t *testing.T) {
++	env := newApifooAsyncTestEnv(t, func(c *gin.Context) {
++		c.JSON(http.StatusOK, gin.H{"data": []gin.H{{"b64_json": base64.StdEncoding.EncodeToString(apifooTestPNG(t))}}})
++	})
++	oldBackoff := apifooAsyncImageSaveBackoff
++	apifooAsyncImageSaveBackoff = time.Millisecond
++	t.Cleanup(func() { apifooAsyncImageSaveBackoff = oldBackoff })
++	save := apifooAsyncImageStoreSave
++	var mu sync.Mutex
++	failures := 0
++	apifooAsyncImageStoreSave = func(rec *apifooAsyncImageRecord) error {
++		mu.Lock()
++		if rec.Status != apifooAsyncImageStatusProcessing && failures < 2 {
++			failures++
++			mu.Unlock()
++			return errors.New("redis: connection reset")
++		}
++		mu.Unlock()
++		return save(rec)
++	}
++	id := submitID(t, env.do(t, http.MethodPost, "/v1/images/generations/async", strings.NewReader(`{"model":"m","prompt":"p"}`), "application/json", "7", "11"))
++	rec := env.wait(t, id)
++	if rec.Status != apifooAsyncImageStatusCompleted || failures != 2 || !strings.HasSuffix(rec.ImageURL, id+"-0.png") {
++		t.Fatalf("record after two failed saves: %+v (failures %d)", rec, failures)
++	}
++}
++
++// 12-09 review: a 2xx that carries only an error (upstream 200 + error body, or a
++// status code mapping) was refunded by the relay; the task must not say "completed".
++func TestApifooAsyncImage_ErrorOnly2xxFails(t *testing.T) {
++	env := newApifooAsyncTestEnv(t, func(c *gin.Context) {
++		c.JSON(http.StatusOK, gin.H{"error": gin.H{"message": "upstream busy", "type": "upstream_error"}})
++	})
++	id := submitID(t, env.do(t, http.MethodPost, "/v1/images/generations/async", strings.NewReader(`{"model":"m","prompt":"p"}`), "application/json", "7", "11"))
++	rec := env.wait(t, id)
++	if rec.Status != apifooAsyncImageStatusFailed || rec.HTTPStatus != http.StatusBadGateway || !strings.Contains(string(rec.Error), "upstream busy") || rec.Result != nil {
++		t.Fatalf("record: %+v error=%s", rec, rec.Error)
++	}
++	for body, want := range map[string]bool{
++		`{"error":{"message":"x"}}`:                true,
++		`{"data":[],"error":{"message":"x"}}`:      true,
++		`{"data":[{"url":"u"}],"error":{"m":"x"}}`: false,
++		`{"data":[{"url":"u"}]}`:                   false,
++		`{"data":[{"url":"u"}],"error":null}`:      false,
++		`{"created":1,"data":null,"error":null}`:   false,
++	} {
++		if got := apifooAsyncImageErrorOnly([]byte(body)); got != want {
++			t.Errorf("errorOnly(%s) = %v, want %v", body, got, want)
++		}
++	}
++}
++
++// 12-09 review: a panic after the relay billed hands back the billed response.
++func TestApifooAsyncImage_PanicAfterBillingKeepsResult(t *testing.T) {
++	env := newApifooAsyncTestEnv(t, func(c *gin.Context) {
++		c.JSON(http.StatusOK, gin.H{"data": []gin.H{{"url": "https://upstream.example/a.png"}}})
++	})
++	apifooAsyncImageHTTP = &http.Client{Transport: apifooPanicTransport{}}
++	id := submitID(t, env.do(t, http.MethodPost, "/v1/images/generations/async", strings.NewReader(`{"model":"m","prompt":"p"}`), "application/json", "7", "11"))
++	rec := env.wait(t, id)
++	if rec.Status != apifooAsyncImageStatusCompleted || rec.ImageURL != "https://upstream.example/a.png" || !strings.Contains(string(rec.Result), "upstream.example/a.png") {
++		t.Fatalf("record: %+v result=%s", rec, rec.Result)
++	}
++}
++
++type apifooPanicTransport struct{}
++
++func (apifooPanicTransport) RoundTrip(*http.Request) (*http.Response, error) { panic("boom") }
++
++// 12-09 review: a task stuck past its maximum life is reported as timed out, not
++// as "the server restarted".
++func TestApifooAsyncImage_StuckTaskReportsTimeout(t *testing.T) {
++	env := newApifooAsyncTestEnv(t, nil)
++	id := "imgtask_00112233445566778899aabbccddeeff"
++	created := time.Now().Add(-70 * time.Minute).Unix()
++	// Last heartbeat just before the 60-minute mark, then no more refreshes.
++	_ = apifooAsyncImageStoreSave(&apifooAsyncImageRecord{ID: id, UserID: 7, TokenID: 11, Status: apifooAsyncImageStatusProcessing, CreatedAt: created, HeartbeatAt: created + 59*60 + 30, ExpiresAt: created + 86400})
++	w := env.do(t, http.MethodGet, "/v1/images/tasks/"+id, nil, "", "7", "11")
++	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"failed"`) || !strings.Contains(w.Body.String(), "within 60 minutes") || !strings.Contains(w.Body.String(), `"http_status":504`) {
++		t.Fatalf("stuck: %d %s", w.Code, w.Body.String())
 +	}
 +}
 diff --git a/main.go b/main.go
