@@ -19,6 +19,7 @@ git apply ../apifoo-drain.patch
 git apply ../apifoo-group-price.patch
 git apply ../apifoo-async-image.patch
 git apply ../apifoo-alpha-search.patch
+git apply ../apifoo-reasoning-usage.patch
 printf '%s' "<version>" > VERSION
 docker build -t new-api-patched .
 ```
@@ -92,6 +93,20 @@ Codex web search: lets OpenAI-type channels whose host is listed also relay `POS
 - New option `APIFOO_ALPHA_SEARCH_HOSTS`: comma-separated upstream host suffixes. Empty (the default) means upstream behavior.
 - Relaying and billing are upstream's own: the body is forwarded as-is to `<channel base>/v1/alpha/search`, a success bills one `web_search_preview` call, and an upstream error bills nothing.
 - Changes: new file `relay/apifoo_alpha_search.go` (plus a test); one extra check at the entry of `relay/alpha_search_handler.go`.
+
+### apifoo-reasoning-usage.patch
+
+思考 token 照样按输出计费：有的上游（如 xAI / Grok）的 `completion_tokens` 只算正文，思考 token 单独写在 `completion_tokens_details.reasoning_tokens`，`total_tokens` = 输入 + 正文 + 思考；OpenAI 类型渠道原来只按 `completion_tokens` 计费，思考部分没算钱。
+
+- 只在 `reasoning_tokens` > 0 且 `total_tokens` 正好等于 输入 + `completion_tokens` + 思考 时，把思考 token 加进输出 token 计费。标准 OpenAI 写法（`completion_tokens` 已含思考）对不上这个等式，不受影响。
+- 只改计费用的用量，返回给客户的响应原样不动；流式、非流式都适用。
+- 改动：新文件 `relay/channel/openai/apifoo_reasoning_usage.go`（另加测试），`relay/channel/openai/usage.go` 多调用一行。
+
+Bills reasoning tokens as output: some upstreams (e.g. xAI / Grok) report only the visible text in `completion_tokens`, list reasoning tokens separately in `completion_tokens_details.reasoning_tokens`, and set `total_tokens` = prompt + completion + reasoning. OpenAI-type channels billed only `completion_tokens`, leaving reasoning unbilled.
+
+- Only when `reasoning_tokens` > 0 and `total_tokens` equals exactly prompt + `completion_tokens` + reasoning are the reasoning tokens added to the billed completion tokens. Standard OpenAI usage (reasoning already inside `completion_tokens`) never matches, so it is unaffected.
+- Only the usage used for billing changes; the response returned to the client is untouched. Applies to streaming and non-streaming requests.
+- Changes: new file `relay/channel/openai/apifoo_reasoning_usage.go` (plus a test); one extra call in `relay/channel/openai/usage.go`.
 
 ## 许可证 · License
 

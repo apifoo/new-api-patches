@@ -1,0 +1,157 @@
+From d0ba0ebcccf8ddcd02460c101d6a7ea83fcd1586 Mon Sep 17 00:00:00 2001
+From: apifoo <ops@api.foo>
+Date: Thu, 10 Dec 2026 06:27:45 +0800
+Subject: [PATCH] apifoo-reasoning-usage: bill reasoning tokens reported
+ outside completion_tokens (xAI/Grok style, total = prompt + completion +
+ reasoning)
+
+---
+ .../channel/openai/apifoo_reasoning_usage.go  | 22 +++++
+ .../openai/apifoo_reasoning_usage_test.go     | 93 +++++++++++++++++++
+ relay/channel/openai/usage.go                 |  1 +
+ 3 files changed, 116 insertions(+)
+ create mode 100644 relay/channel/openai/apifoo_reasoning_usage.go
+ create mode 100644 relay/channel/openai/apifoo_reasoning_usage_test.go
+
+diff --git a/relay/channel/openai/apifoo_reasoning_usage.go b/relay/channel/openai/apifoo_reasoning_usage.go
+new file mode 100644
+index 000000000..149f9d501
+--- /dev/null
++++ b/relay/channel/openai/apifoo_reasoning_usage.go
+@@ -0,0 +1,22 @@
++package openai
++
++import "github.com/QuantumNous/new-api/relaykit/dto"
++
++// apifooFoldSeparateReasoning bills reasoning tokens that the upstream reported
++// outside completion_tokens (xAI / Grok style, passed through by apikl):
++// completion_tokens = visible text only, reasoning in
++// completion_tokens_details.reasoning_tokens, total = prompt + completion + reasoning.
++// OpenAI-style usage (completion already includes reasoning, total = prompt +
++// completion) never matches, so it is left alone.
++func apifooFoldSeparateReasoning(usage *dto.Usage) {
++	if usage == nil {
++		return
++	}
++	r := usage.CompletionTokenDetails.ReasoningTokens
++	if r <= 0 || usage.TotalTokens <= 0 {
++		return
++	}
++	if usage.TotalTokens == usage.PromptTokens+usage.CompletionTokens+r {
++		usage.CompletionTokens += r
++	}
++}
+diff --git a/relay/channel/openai/apifoo_reasoning_usage_test.go b/relay/channel/openai/apifoo_reasoning_usage_test.go
+new file mode 100644
+index 000000000..35401fdda
+--- /dev/null
++++ b/relay/channel/openai/apifoo_reasoning_usage_test.go
+@@ -0,0 +1,93 @@
++package openai
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/QuantumNous/new-api/constant"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	relayconstant "github.com/QuantumNous/new-api/relay/constant"
++	"github.com/QuantumNous/new-api/relaykit/dto"
++	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// apifoo patch: xAI (Grok) reports completion_tokens without reasoning tokens and
++// lists them only in completion_tokens_details.reasoning_tokens, with
++// total_tokens = prompt + completion + reasoning. apikl passes that usage through
++// unchanged, so an OpenAI-type channel billed only the visible text. The reasoning
++// tokens are output and must be billed as completion tokens.
++
++func apifooReasonInfo(stream bool) *relaycommon.RelayInfo {
++	return &relaycommon.RelayInfo{
++		OriginModelName: "grok-x", RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions,
++		IsStream: stream, DisablePing: true, StartTime: time.Now(),
++		ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "grok-x"},
++	}
++}
++
++const apifooXaiUsage = `{"prompt_tokens":1223,"completion_tokens":1,"total_tokens":1294,"prompt_tokens_details":{"text_tokens":1223,"cached_tokens":1152},"completion_tokens_details":{"reasoning_tokens":70}}`
++
++func TestApifooReasoningUsage_FoldRules(t *testing.T) {
++	cases := []struct {
++		name                         string
++		prompt, completion, total, r int
++		want                         int
++	}{
++		{"xAI style: reasoning outside completion", 1223, 1, 1294, 70, 71},
++		{"OpenAI style: completion already includes reasoning", 1223, 71, 1294, 70, 71},
++		{"no reasoning", 100, 20, 120, 0, 20},
++		{"no total", 100, 20, 0, 70, 20},
++		{"total matches neither", 100, 20, 500, 70, 20},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			u := &dto.Usage{PromptTokens: tc.prompt, CompletionTokens: tc.completion, TotalTokens: tc.total}
++			u.CompletionTokenDetails.ReasoningTokens = tc.r
++			applyUsagePostProcessing(apifooReasonInfo(false), u, nil)
++			assert.Equal(t, tc.want, u.CompletionTokens)
++			assert.Equal(t, tc.prompt, u.PromptTokens)
++			assert.Equal(t, tc.total, u.TotalTokens)
++			assert.Equal(t, tc.r, u.CompletionTokenDetails.ReasoningTokens)
++		})
++	}
++}
++
++func TestApifooReasoningUsage_NonStream(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	body := `{"id":"x","object":"chat.completion","created":1,"model":"grok-x","choices":[{"index":0,"message":{"role":"assistant","content":"391"},"finish_reason":"stop"}],"usage":` + apifooXaiUsage + `}`
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
++	resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}
++	usage, apiErr := OpenaiHandler(c, apifooReasonInfo(false), resp)
++	require.Nil(t, apiErr)
++	require.NotNil(t, usage)
++	assert.Equal(t, 71, usage.CompletionTokens, "reasoning must be billed as output")
++	assert.Equal(t, 1152, usage.PromptTokensDetails.CachedTokens, "cache details must survive")
++}
++
++func TestApifooReasoningUsage_Stream(t *testing.T) {
++	prev := constant.StreamingTimeout
++	constant.StreamingTimeout = 30
++	t.Cleanup(func() { constant.StreamingTimeout = prev })
++	gin.SetMode(gin.TestMode)
++	chunk := `{"id":"x","object":"chat.completion.chunk","created":1,"model":"grok-x","choices":[{"index":0,"delta":{"content":"391"}}]}`
++	last := `{"id":"x","object":"chat.completion.chunk","created":1,"model":"grok-x","choices":[],"usage":` + apifooXaiUsage + `}`
++	body := "data: " + chunk + "\n\ndata: " + last + "\n\ndata: [DONE]\n\n"
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
++	resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}
++	usage, apiErr := OaiStreamHandler(c, apifooReasonInfo(true), resp)
++	require.Nil(t, apiErr)
++	require.NotNil(t, usage)
++	assert.Equal(t, 71, usage.CompletionTokens, "reasoning must be billed as output")
++	assert.Equal(t, 1152, usage.PromptTokensDetails.CachedTokens, "cache details must survive")
++}
+diff --git a/relay/channel/openai/usage.go b/relay/channel/openai/usage.go
+index cd43f5354..1851d1714 100644
+--- a/relay/channel/openai/usage.go
++++ b/relay/channel/openai/usage.go
+@@ -11,6 +11,7 @@ func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, res
+ 	if info == nil || usage == nil {
+ 		return
+ 	}
++	apifooFoldSeparateReasoning(usage) // apifoo patch: xAI-style reasoning outside completion_tokens
+ 
+ 	switch info.ChannelType {
+ 	case constant.ChannelTypeDeepSeek:
+-- 
+2.53.0
+
