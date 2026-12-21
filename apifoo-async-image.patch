@@ -1,30 +1,1310 @@
-From 27f45af63c4dd53f1d5d7a5d7003b0ea15e116b8 Mon Sep 17 00:00:00 2001
+From 83f87a3be52a862972bb2c689ed40af1abe4f89a Mon Sep 17 00:00:00 2001
 From: apifoo <ops@api.foo>
-Date: Wed, 9 Dec 2026 06:38:58 +0800
-Subject: [PATCH] apifoo-async-image: async image tasks (POST
- /v1/images/{generations,edits}/async, GET /v1/images/tasks/:id, GET
- /v1/images/files/:name)
+Date: Fri, 18 Dec 2026 21:16:12 +0800
+Subject: [PATCH] apifoo: async image generation & Gemini LRO (adapted for
+ v1.0.0-rc.53)
 
-12-09: retry the final record save; a panic after billing keeps the billed
-response; a 2xx carrying only an error fails the task; tasks running past
-60 minutes stop refreshing and are reported as timed out; the timeout check
-uses the task's own context; billed-but-failed tasks are logged.
 ---
- controller/apifoo_async_image.go      | 1021 +++++++++++++++++++++++++
- controller/apifoo_async_image_test.go |  663 ++++++++++++++++
- main.go                               |    9 +
- router/relay-router.go                |    9 +
- router/task-plugin-protocol-router.go |   19 +
- 5 files changed, 1721 insertions(+)
+ controller/apifoo_async_gemini.go      |  927 +++++++++++++++++++++
+ controller/apifoo_async_gemini_test.go |  342 ++++++++
+ controller/apifoo_async_image.go       | 1027 ++++++++++++++++++++++++
+ controller/apifoo_async_image_test.go  |  663 +++++++++++++++
+ main.go                                |    9 +
+ router/relay-router.go                 |   18 +
+ router/task-plugin-protocol-router.go  |   19 +
+ 7 files changed, 3005 insertions(+)
+ create mode 100644 controller/apifoo_async_gemini.go
+ create mode 100644 controller/apifoo_async_gemini_test.go
  create mode 100644 controller/apifoo_async_image.go
  create mode 100644 controller/apifoo_async_image_test.go
 
+diff --git a/controller/apifoo_async_gemini.go b/controller/apifoo_async_gemini.go
+new file mode 100644
+index 000000000..bfd087e79
+--- /dev/null
++++ b/controller/apifoo_async_gemini.go
+@@ -0,0 +1,927 @@
++package controller
++
++import (
++	"bytes"
++	"context"
++	"crypto/rand"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/logger"
++	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/gin-gonic/gin"
++)
++
++// apifoo async gemini operations (api.foo patch apifoo-async-image):
++// Google Long-Running Operations style endpoints for Gemini native image models:
++//   POST /v1beta/models/{model}:asyncGenerateContent
++//   GET  /v1beta/operations/:op_id
++//   GET  /v1beta/media/:name
++const (
++	apifooGeminiOpStateRunning   = "RUNNING"
++	apifooGeminiOpStateSucceeded = "SUCCEEDED"
++	apifooGeminiOpStateFailed    = "FAILED"
++
++	apifooGeminiOpRedisPrefix = "apifoo:gemop:"
++)
++
++var (
++	apifooGeminiOpIDExpr       = regexp.MustCompile(`^gimg_[0-9a-f]{32}$`)
++	apifooGeminiMediaFileExpr  = regexp.MustCompile(`^gimg_[0-9a-f]{32}-[0-9]{1,3}\.(png|jpg|webp|gif)$`)
++	apifooGeminiOpStoreSave    = apifooGeminiOpRedisSave
++	apifooGeminiOpStoreGet     = apifooGeminiOpRedisGet
++	apifooAsyncGeminiRelay     = func(c *gin.Context) { Relay(c, types.RelayFormatGemini) }
++)
++
++type apifooGeminiOutput struct {
++	URL      string `json:"url"`
++	MimeType string `json:"mime_type"`
++}
++
++type apifooGeminiOpError struct {
++	Code    int             `json:"code"`
++	Status  string          `json:"status"`
++	Message string          `json:"message"`
++	Details json.RawMessage `json:"details,omitempty"`
++}
++
++type apifooGeminiOpRecord struct {
++	ID          string               `json:"id"`
++	UserID      int                  `json:"user_id"`
++	TokenID     int                  `json:"token_id"`
++	Model       string               `json:"model"`
++	Done        bool                 `json:"done"`
++	State       string               `json:"state"`
++	Outputs     []apifooGeminiOutput `json:"outputs,omitempty"`
++	Response    json.RawMessage      `json:"response,omitempty"`
++	Error       *apifooGeminiOpError `json:"error,omitempty"`
++	CreatedAt   int64                `json:"created_at"`
++	HeartbeatAt int64                `json:"heartbeat_at,omitempty"`
++	CompletedAt *int64               `json:"completed_at,omitempty"`
++	ExpiresAt   int64                `json:"expires_at"`
++}
++
++type apifooGeminiOpTask struct {
++	mu     sync.Mutex
++	rec    *apifooGeminiOpRecord
++	done   bool
++	billed json.RawMessage
++}
++
++var apifooGeminiOpRun = struct {
++	sync.Mutex
++	tasks map[string]*apifooGeminiOpTask
++}{tasks: map[string]*apifooGeminiOpTask{}}
++
++func apifooGeminiNewOpID() (string, error) {
++	var b [16]byte
++	if _, err := rand.Read(b[:]); err != nil {
++		return "", err
++	}
++	return "gimg_" + hex.EncodeToString(b[:]), nil
++}
++
++func apifooGeminiMediaBase(c *gin.Context) string {
++	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("APIFOO_ASYNC_GEMINI_MEDIA_BASE")), "/"); base != "" {
++		return base
++	}
++	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("APIFOO_ASYNC_IMAGE_PUBLIC_BASE")), "/"); base != "" {
++		if idx := strings.Index(base, "/v1/images/files"); idx > 0 {
++			return base[:idx] + "/v1beta/media"
++		}
++	}
++	scheme := "https"
++	if proto := c.GetHeader("X-Forwarded-Proto"); proto != "" {
++		scheme = strings.TrimSpace(strings.Split(proto, ",")[0])
++	} else if c.Request.TLS == nil {
++		scheme = "http"
++	}
++	return scheme + "://" + c.Request.Host + "/v1beta/media"
++}
++
++func apifooGeminiRPCStatus(httpCode int) string {
++	switch httpCode {
++	case http.StatusBadRequest:
++		return "INVALID_ARGUMENT"
++	case http.StatusUnauthorized:
++		return "UNAUTHENTICATED"
++	case http.StatusForbidden:
++		return "PERMISSION_DENIED"
++	case http.StatusNotFound:
++		return "NOT_FOUND"
++	case http.StatusTooManyRequests:
++		return "RESOURCE_EXHAUSTED"
++	case http.StatusGatewayTimeout:
++		return "DEADLINE_EXCEEDED"
++	case http.StatusServiceUnavailable:
++		return "UNAVAILABLE"
++	default:
++		if httpCode >= 500 {
++			return "INTERNAL"
++		}
++		return "FAILED_PRECONDITION"
++	}
++}
++
++func apifooGeminiRPCError(c *gin.Context, code int, status, message string) {
++	c.Header("Cache-Control", "no-store")
++	c.JSON(code, gin.H{
++		"error": gin.H{
++			"code":    code,
++			"status":  status,
++			"message": message,
++		},
++	})
++}
++
++func apifooGeminiOpRedisSave(rec *apifooGeminiOpRecord) error {
++	data, err := json.Marshal(rec)
++	if err != nil {
++		return err
++	}
++	return common.RedisSet(apifooGeminiOpRedisPrefix+rec.ID, string(data), apifooAsyncImageTTL)
++}
++
++func apifooGeminiOpRedisGet(id string) (*apifooGeminiOpRecord, error) {
++	raw, err := common.RedisGet(apifooGeminiOpRedisPrefix + id)
++	if err != nil {
++		if strings.Contains(err.Error(), "redis: nil") {
++			return nil, errApifooAsyncImageNotFound
++		}
++		return nil, err
++	}
++	var rec apifooGeminiOpRecord
++	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
++		return nil, err
++	}
++	return &rec, nil
++}
++
++// ApifooAsyncImageTaskAuthCompat lets Gemini callers pass x-goog-api-key,
++// x-api-key or ?key= on read-only operation/task status routes.
++func ApifooAsyncImageTaskAuthCompat(c *gin.Context) {
++	if strings.TrimSpace(c.GetHeader("Authorization")) == "" {
++		if k := strings.TrimSpace(c.GetHeader("x-goog-api-key")); k != "" {
++			c.Request.Header.Set("Authorization", "Bearer "+k)
++		} else if k := strings.TrimSpace(c.GetHeader("x-api-key")); k != "" {
++			c.Request.Header.Set("Authorization", "Bearer "+k)
++		} else if k := strings.TrimSpace(c.Query("key")); k != "" {
++			c.Request.Header.Set("Authorization", "Bearer "+k)
++		}
++	}
++	c.Next()
++}
++
++// ApifooAsyncGeminiRoute intercepts POST /v1beta/models/{model}:asyncGenerateContent
++// before auth/rate-limit/distribution, validates the image gate and rewrites the
++// path to :generateContent so the rest of the chain behaves identically to sync.
++func ApifooAsyncGeminiRoute(c *gin.Context) {
++	if c.Request.Method == http.MethodPost && strings.HasSuffix(c.Request.URL.Path, ":asyncStreamGenerateContent") {
++		if !apifooAsyncImageEnabled() {
++			apifooGeminiRPCError(c, http.StatusNotFound, "UNIMPLEMENTED", "asynchronous generation is not enabled")
++		} else {
++			apifooGeminiRPCError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "streaming generation cannot be submitted asynchronously")
++		}
++		c.Abort()
++		return
++	}
++	const actionSuffix = ":asyncGenerateContent"
++	if c.Request.Method != http.MethodPost || !strings.HasSuffix(c.Request.URL.Path, actionSuffix) {
++		c.Next()
++		return
++	}
++	if !apifooAsyncImageEnabled() {
++		apifooGeminiRPCError(c, http.StatusNotFound, "UNIMPLEMENTED", "asynchronous generation is not enabled")
++		c.Abort()
++		return
++	}
++	const prefix = "/v1beta/models/"
++	if !strings.HasPrefix(c.Request.URL.Path, prefix) {
++		apifooGeminiRPCError(c, http.StatusNotFound, "NOT_FOUND", "invalid model path")
++		c.Abort()
++		return
++	}
++	modelName := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(c.Request.URL.Path, prefix), actionSuffix))
++	if modelName == "" || strings.ContainsAny(modelName, "/:\\") || strings.Contains(modelName, "..") {
++		apifooGeminiRPCError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid model name in path")
++		c.Abort()
++		return
++	}
++	if !isApifooGeminiAsyncImageModel(modelName) {
++		storage, err := common.GetBodyStorage(c)
++		var body []byte
++		if err == nil {
++			body, err = storage.Bytes()
++		}
++		if err != nil || !apifooGeminiBodyAsksForImage(body) {
++			apifooGeminiRPCError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "asyncGenerateContent only supports image generation models or requests with IMAGE response modality")
++			c.Abort()
++			return
++		}
++	}
++
++	syncPath := prefix + modelName + ":generateContent"
++	c.Set("apifoo_async_image", true)
++	c.Set("apifoo_async_gemini", true)
++	c.Set("apifoo_async_gemini_model", modelName)
++	origPath, origRawPath := c.Request.URL.Path, c.Request.URL.RawPath
++	c.Request.URL.Path = syncPath
++	c.Request.URL.RawPath = ""
++	origParams := c.Params
++	if len(c.Params) > 0 {
++		patched := make(gin.Params, len(c.Params))
++		copy(patched, c.Params)
++		for i := range patched {
++			if patched[i].Key == "path" {
++				patched[i].Value = "/" + modelName + ":generateContent"
++			}
++		}
++		c.Params = patched
++	}
++	c.Next()
++	c.Request.URL.Path, c.Request.URL.RawPath = origPath, origRawPath
++	c.Params = origParams
++}
++
++func apifooGeminiOpAcquire(id string, rec *apifooGeminiOpRecord, size int64) (*apifooGeminiOpTask, int, string) {
++	r := &apifooAsyncImageRun
++	r.Lock()
++	defer r.Unlock()
++	switch {
++	case r.shuttingDown:
++		return nil, http.StatusServiceUnavailable, "service is restarting; please retry shortly"
++	case int64(r.count) >= apifooAsyncImageEnvInt("APIFOO_ASYNC_IMAGE_MAX_INFLIGHT", 200):
++		return nil, http.StatusTooManyRequests, "global async generation capacity reached; please retry later"
++	case int64(r.perUser[rec.UserID]) >= apifooAsyncImageEnvInt("APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_PER_USER", 20):
++		return nil, http.StatusTooManyRequests, "per-account async generation limit reached; wait for active operations to complete"
++	case r.bytes+size > apifooAsyncImageEnvInt("APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_MB", 1024)<<20:
++		return nil, http.StatusTooManyRequests, "async payload memory limit reached; please retry later"
++	}
++	task := &apifooGeminiOpTask{rec: rec}
++	r.perUser[rec.UserID]++
++	r.count++
++	r.bytes += size
++
++	apifooGeminiOpRun.Lock()
++	apifooGeminiOpRun.tasks[id] = task
++	apifooGeminiOpRun.Unlock()
++	return task, 0, ""
++}
++
++func apifooGeminiOpRelease(id string, userID int, size int64) {
++	apifooGeminiOpRun.Lock()
++	delete(apifooGeminiOpRun.tasks, id)
++	apifooGeminiOpRun.Unlock()
++
++	r := &apifooAsyncImageRun
++	r.Lock()
++	if r.perUser[userID]--; r.perUser[userID] <= 0 {
++		delete(r.perUser, userID)
++	}
++	r.count--
++	r.bytes -= size
++	r.Unlock()
++}
++
++// ApifooAsyncGeminiSubmit handles POST /v1beta/models/{model}:asyncGenerateContent
++// after auth/rate-limit/distribution, returning a Google Long-Running Operation.
++func ApifooAsyncGeminiSubmit(c *gin.Context) {
++	if !apifooAsyncImageEnabled() {
++		apifooGeminiRPCError(c, http.StatusNotFound, "UNIMPLEMENTED", "asynchronous generation is not enabled")
++		return
++	}
++	userID := c.GetInt("id")
++	tokenID := c.GetInt("token_id")
++	if userID <= 0 || tokenID <= 0 {
++		apifooGeminiRPCError(c, http.StatusForbidden, "PERMISSION_DENIED", "API key required for asynchronous generation")
++		return
++	}
++
++	storage, err := common.GetBodyStorage(c)
++	if err != nil {
++		apifooGeminiRPCError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "unable to read request body")
++		return
++	}
++	view, err := storage.Bytes()
++	if err != nil {
++		apifooGeminiRPCError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "unable to read request body")
++		return
++	}
++	if len(view) == 0 {
++		apifooGeminiRPCError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "request body cannot be empty")
++		return
++	}
++	body := append([]byte(nil), view...)
++	if !json.Valid(body) {
++		apifooGeminiRPCError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "request body must be valid JSON")
++		return
++	}
++
++	id, err := apifooGeminiNewOpID()
++	if err != nil {
++		apifooGeminiRPCError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "operation store unavailable")
++		return
++	}
++	now := apifooAsyncImageNow().UTC()
++	modelName := c.GetString("apifoo_async_gemini_model")
++	rec := &apifooGeminiOpRecord{
++		ID:          id,
++		UserID:      userID,
++		TokenID:     tokenID,
++		Model:       modelName,
++		Done:        false,
++		State:       apifooGeminiOpStateRunning,
++		CreatedAt:   now.Unix(),
++		HeartbeatAt: now.Unix(),
++		ExpiresAt:   now.Add(apifooAsyncImageTTL).Unix(),
++	}
++	size := int64(len(body))
++	task, status, message := apifooGeminiOpAcquire(id, rec, size)
++	if task == nil {
++		if status == http.StatusTooManyRequests {
++			c.Header("Retry-After", "10")
++		}
++		apifooGeminiRPCError(c, status, apifooGeminiRPCStatus(status), message)
++		return
++	}
++	if err := apifooGeminiOpStoreSave(rec); err != nil {
++		apifooGeminiOpRelease(id, userID, size)
++		logger.LogError(c, "apifoo async gemini: save operation failed: "+err.Error())
++		apifooGeminiRPCError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "operation store unavailable")
++		return
++	}
++
++	taskCtx, recorder, cancel := apifooAsyncImageTaskContext(c, body)
++	mediaBase := apifooGeminiMediaBase(c)
++	apifooAsyncImageCleanOnce.Do(apifooAsyncImageStartCleaner)
++
++	opPath := "/v1beta/operations/" + id
++	c.Header("Cache-Control", "no-store")
++	c.Header("Location", opPath)
++	c.Header("Retry-After", "3")
++	c.JSON(http.StatusAccepted, gin.H{
++		"name":         "operations/" + id,
++		"operation_id": id,
++		"done":         false,
++		"state":        rec.State,
++		"metadata": gin.H{
++			"model":      rec.Model,
++			"created_at": rec.CreatedAt,
++			"expires_at": rec.ExpiresAt,
++		},
++	})
++
++	go apifooGeminiOpExecute(task, size, taskCtx, recorder, cancel, mediaBase)
++}
++
++func apifooGeminiOpExecute(task *apifooGeminiOpTask, size int64, taskCtx *gin.Context, recorder *httptest.ResponseRecorder, cancel context.CancelFunc, mediaBase string) {
++	rec := task.rec
++	defer apifooGeminiOpRelease(rec.ID, rec.UserID, size)
++	defer cancel()
++	defer func() {
++		common.CleanupBodyStorage(taskCtx)
++		if form := taskCtx.Request.MultipartForm; form != nil {
++			_ = form.RemoveAll()
++		}
++	}()
++	stopHeartbeat := make(chan struct{})
++	defer close(stopHeartbeat)
++	go apifooGeminiOpBeat(task, stopHeartbeat)
++	defer func() {
++		if recovered := recover(); recovered != nil {
++			logger.LogError(taskCtx, fmt.Sprintf("apifoo async gemini: operation %s panicked: %v", rec.ID, recovered))
++			task.mu.Lock()
++			billed := task.billed
++			task.mu.Unlock()
++			if billed != nil {
++				apifooGeminiOpFinish(task, apifooGeminiOpStateSucceeded, nil, billed, nil)
++				return
++			}
++			apifooGeminiOpFinish(task, apifooGeminiOpStateFailed, nil, nil, &apifooGeminiOpError{
++				Code:    http.StatusInternalServerError,
++				Status:  "INTERNAL",
++				Message: "generation operation failed unexpectedly",
++			})
++		}
++	}()
++
++	execCtx := taskCtx.Request.Context()
++	apifooAsyncGeminiRelay(taskCtx)
++
++	body := bytes.TrimSpace(recorder.Body.Bytes())
++	if err := execCtx.Err(); err != nil && len(body) == 0 {
++		apifooGeminiOpFinish(task, apifooGeminiOpStateFailed, nil, nil, &apifooGeminiOpError{
++			Code:    http.StatusGatewayTimeout,
++			Status:  "DEADLINE_EXCEEDED",
++			Message: "generation operation timed out",
++		})
++		return
++	}
++	status := recorder.Code
++	if status == 0 {
++		status = http.StatusOK
++	}
++	if status < 200 || status >= 300 {
++		apifooGeminiOpFinish(task, apifooGeminiOpStateFailed, nil, nil, apifooGeminiExtractOpError(status, body))
++		return
++	}
++	if len(body) == 0 || !json.Valid(body) {
++		common.SysLog(fmt.Sprintf("apifoo async gemini: operation %s (user %d, token %d) returned non-JSON after 2xx", rec.ID, rec.UserID, rec.TokenID))
++		apifooGeminiOpFinish(task, apifooGeminiOpStateFailed, nil, nil, &apifooGeminiOpError{
++			Code:    http.StatusBadGateway,
++			Status:  "INTERNAL",
++			Message: "upstream returned an invalid JSON response",
++		})
++		return
++	}
++	if apifooGeminiErrorOnly(body) {
++		apifooGeminiOpFinish(task, apifooGeminiOpStateFailed, nil, nil, apifooGeminiExtractOpError(http.StatusBadGateway, body))
++		return
++	}
++	task.mu.Lock()
++	task.billed = body
++	task.mu.Unlock()
++
++	rewritten, outputs, err := apifooGeminiStoreMedia(rec.ID, body, mediaBase)
++	if err != nil {
++		logger.LogError(taskCtx, fmt.Sprintf("apifoo async gemini: operation %s: store media failed: %v", rec.ID, err))
++		if len(body) > 512<<10 {
++			apifooGeminiOpFinish(task, apifooGeminiOpStateFailed, nil, nil, &apifooGeminiOpError{
++				Code:    http.StatusBadGateway,
++				Status:  "INTERNAL",
++				Message: "failed to store generated media",
++			})
++			return
++		}
++		rewritten = body
++	}
++	apifooGeminiOpFinish(task, apifooGeminiOpStateSucceeded, outputs, rewritten, nil)
++}
++
++func apifooGeminiOpBeat(task *apifooGeminiOpTask, stop <-chan struct{}) {
++	ticker := time.NewTicker(apifooAsyncImageHeartbeat)
++	defer ticker.Stop()
++	stuckLogged := false
++	for {
++		select {
++		case <-stop:
++			return
++		case <-ticker.C:
++			task.mu.Lock()
++			if !task.done && task.rec.State == apifooGeminiOpStateRunning &&
++				apifooAsyncImageNow().UTC().Unix()-task.rec.CreatedAt > int64(apifooAsyncImageMaxLife/time.Second) {
++				if !stuckLogged {
++					stuckLogged = true
++					common.SysLog(fmt.Sprintf("apifoo async gemini: operation %s (user %d, token %d) exceeded %s; stopping heartbeat", task.rec.ID, task.rec.UserID, task.rec.TokenID, apifooAsyncImageMaxLife))
++				}
++			} else if !task.done && task.rec.State == apifooGeminiOpStateRunning {
++				task.rec.HeartbeatAt = apifooAsyncImageNow().UTC().Unix()
++				if err := apifooGeminiOpStoreSave(task.rec); err != nil {
++					common.SysLog(fmt.Sprintf("apifoo async gemini: operation %s: heartbeat save failed: %v", task.rec.ID, err))
++				}
++			}
++			task.mu.Unlock()
++		}
++	}
++}
++
++func apifooGeminiOpFinish(task *apifooGeminiOpTask, state string, outputs []apifooGeminiOutput, response json.RawMessage, opErr *apifooGeminiOpError) {
++	task.mu.Lock()
++	rec := task.rec
++	now := apifooAsyncImageNow().UTC()
++	completed := now.Unix()
++	rec.Done = true
++	rec.State = state
++	rec.Outputs = outputs
++	rec.Response = response
++	rec.Error = opErr
++	rec.CompletedAt = &completed
++	rec.ExpiresAt = now.Add(apifooAsyncImageTTL).Unix()
++	task.done = true
++	task.mu.Unlock()
++
++	var err error
++	for attempt, wait := 1, apifooAsyncImageSaveBackoff; ; attempt, wait = attempt+1, wait*2 {
++		if err = apifooGeminiOpStoreSave(rec); err == nil {
++			return
++		}
++		if attempt == 4 {
++			break
++		}
++		time.Sleep(wait)
++	}
++	common.SysLog(fmt.Sprintf("apifoo async gemini: operation %s (user %d, token %d): save result failed after 4 tries: %v", rec.ID, rec.UserID, rec.TokenID, err))
++}
++
++func apifooGeminiOpShutdownMark() {
++	apifooGeminiOpRun.Lock()
++	tasks := make([]*apifooGeminiOpTask, 0, len(apifooGeminiOpRun.tasks))
++	for _, t := range apifooGeminiOpRun.tasks {
++		tasks = append(tasks, t)
++	}
++	apifooGeminiOpRun.Unlock()
++
++	for _, task := range tasks {
++		task.mu.Lock()
++		if !task.done && task.billed != nil {
++			rec := task.rec
++			now := apifooAsyncImageNow().UTC().Unix()
++			rec.Done = true
++			rec.CompletedAt = &now
++			rec.ExpiresAt = now + int64(apifooAsyncImageTTL/time.Second)
++			if len(task.billed) <= 512<<10 {
++				rec.State = apifooGeminiOpStateSucceeded
++				rec.Response = task.billed
++				rec.Error = nil
++			} else {
++				rec.State = apifooGeminiOpStateFailed
++				rec.Error = &apifooGeminiOpError{
++					Code:    http.StatusServiceUnavailable,
++					Status:  "UNAVAILABLE",
++					Message: "operation interrupted while saving generated media; please contact support if billed",
++				}
++				common.SysLog(fmt.Sprintf("apifoo async gemini: operation %s (user %d, token %d) interrupted after billing before media save", rec.ID, rec.UserID, rec.TokenID))
++			}
++			_ = apifooGeminiOpStoreSave(rec)
++		} else if !task.done {
++			rec := task.rec
++			now := apifooAsyncImageNow().UTC().Unix()
++			rec.Done = true
++			rec.State = apifooGeminiOpStateFailed
++			rec.Error = &apifooGeminiOpError{
++				Code:    http.StatusServiceUnavailable,
++				Status:  "UNAVAILABLE",
++				Message: "operation interrupted by server restart; please resubmit",
++			}
++			rec.CompletedAt = &now
++			_ = apifooGeminiOpStoreSave(rec)
++			common.SysLog(fmt.Sprintf("apifoo async gemini: operation %s (user %d, token %d) interrupted by shutdown", rec.ID, rec.UserID, rec.TokenID))
++		}
++		task.mu.Unlock()
++	}
++}
++
++// ApifooAsyncGeminiGet handles GET /v1beta/operations/:op_id (read-only auth).
++func ApifooAsyncGeminiGet(c *gin.Context) {
++	if !common.RedisEnabled {
++		apifooGeminiRPCError(c, http.StatusNotFound, "UNIMPLEMENTED", "asynchronous generation is not enabled")
++		return
++	}
++	id := strings.TrimSpace(c.Param("op_id"))
++	if !apifooGeminiOpIDExpr.MatchString(id) {
++		apifooGeminiRPCError(c, http.StatusNotFound, "NOT_FOUND", "operation not found")
++		return
++	}
++	rec, err := apifooGeminiOpStoreGet(id)
++	if err != nil {
++		if errors.Is(err, errApifooAsyncImageNotFound) {
++			apifooGeminiRPCError(c, http.StatusNotFound, "NOT_FOUND", "operation not found")
++			return
++		}
++		apifooGeminiRPCError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "operation store unavailable")
++		return
++	}
++	if rec.UserID != c.GetInt("id") || rec.TokenID != c.GetInt("token_id") {
++		apifooGeminiRPCError(c, http.StatusNotFound, "NOT_FOUND", "operation not found")
++		return
++	}
++	lastSeen := rec.HeartbeatAt
++	if lastSeen < rec.CreatedAt {
++		lastSeen = rec.CreatedAt
++	}
++	if !rec.Done && rec.State == apifooGeminiOpStateRunning &&
++		apifooAsyncImageNow().Unix()-lastSeen > int64(apifooAsyncImageStaleAfter/time.Second) {
++		rec.Done = true
++		rec.State = apifooGeminiOpStateFailed
++		if lastSeen-rec.CreatedAt >= int64(apifooAsyncImageMaxLife/time.Second)-int64(apifooAsyncImageHeartbeat/time.Second) {
++			rec.Error = &apifooGeminiOpError{
++				Code:    http.StatusGatewayTimeout,
++				Status:  "DEADLINE_EXCEEDED",
++				Message: "generation operation exceeded maximum wait time; please resubmit",
++			}
++		} else {
++			rec.Error = &apifooGeminiOpError{
++				Code:    http.StatusServiceUnavailable,
++				Status:  "UNAVAILABLE",
++				Message: "operation interrupted by server restart; please resubmit",
++			}
++		}
++	}
++
++	c.Header("Cache-Control", "no-store")
++	if !rec.Done {
++		c.Header("Retry-After", "3")
++	}
++	meta := gin.H{
++		"model":      rec.Model,
++		"created_at": rec.CreatedAt,
++		"expires_at": rec.ExpiresAt,
++	}
++	if rec.CompletedAt != nil {
++		meta["completed_at"] = *rec.CompletedAt
++	}
++	out := gin.H{
++		"name":         "operations/" + rec.ID,
++		"operation_id": rec.ID,
++		"done":         rec.Done,
++		"state":        rec.State,
++		"metadata":     meta,
++	}
++	if len(rec.Outputs) > 0 {
++		out["outputs"] = rec.Outputs
++	}
++	if len(rec.Response) > 0 {
++		out["response"] = rec.Response
++	}
++	if rec.Error != nil {
++		out["error"] = rec.Error
++	}
++	c.JSON(http.StatusOK, out)
++}
++
++// ApifooAsyncGeminiMedia serves stored Gemini operation media at GET /v1beta/media/:name.
++func ApifooAsyncGeminiMedia(c *gin.Context) {
++	name := c.Param("name")
++	if !apifooGeminiMediaFileExpr.MatchString(name) {
++		c.Status(http.StatusNotFound)
++		return
++	}
++	path := filepath.Join(apifooAsyncImageDir(), name)
++	info, err := os.Stat(path)
++	if err != nil || info.IsDir() || apifooAsyncImageNow().Sub(info.ModTime()) > apifooAsyncImageFileKeep {
++		c.Status(http.StatusNotFound)
++		return
++	}
++	contentType := map[string]string{"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp", "gif": "image/gif"}[strings.TrimPrefix(filepath.Ext(name), ".")]
++	c.Header("Content-Type", contentType)
++	c.Header("Cache-Control", "private, max-age=86400")
++	c.Header("X-Content-Type-Options", "nosniff")
++	c.File(path)
++}
++
++func apifooGeminiStoreMedia(id string, body []byte, mediaBase string) (json.RawMessage, []apifooGeminiOutput, error) {
++	var envelope map[string]json.RawMessage
++	if err := json.Unmarshal(body, &envelope); err != nil {
++		return nil, nil, err
++	}
++	rawCandidates, ok := envelope["candidates"]
++	if !ok {
++		return body, nil, nil
++	}
++	var candidates []map[string]json.RawMessage
++	if err := json.Unmarshal(rawCandidates, &candidates); err != nil {
++		return nil, nil, err
++	}
++	dir := apifooAsyncImageDir()
++	if err := os.MkdirAll(dir, 0o750); err != nil {
++		return nil, nil, err
++	}
++
++	var outputs []apifooGeminiOutput
++	var thoughtOutputs []apifooGeminiOutput
++	imgIdx := 0
++	changed := false
++	for ci, cand := range candidates {
++		rawContent, ok := cand["content"]
++		if !ok || len(rawContent) == 0 || string(rawContent) == "null" {
++			continue
++		}
++		var content map[string]json.RawMessage
++		if json.Unmarshal(rawContent, &content) != nil {
++			continue
++		}
++		rawParts, ok := content["parts"]
++		if !ok || len(rawParts) == 0 || string(rawParts) == "null" {
++			continue
++		}
++		var parts []map[string]json.RawMessage
++		if json.Unmarshal(rawParts, &parts) != nil {
++			continue
++		}
++		partsChanged := false
++		for pi, part := range parts {
++			// Strip oversized thoughtSignature (>8KB) so batch jobs never bloat Redis.
++			for _, sigKey := range []string{"thoughtSignature", "thought_signature"} {
++				if rawSig, ok := part[sigKey]; ok && len(rawSig) > 8192 {
++					delete(part, sigKey)
++					parts[pi] = part
++					partsChanged = true
++					changed = true
++				}
++			}
++			isThought := false
++			if rawTh, ok := part["thought"]; ok {
++				_ = json.Unmarshal(rawTh, &isThought)
++			}
++			inlineKey := ""
++			var rawInline json.RawMessage
++			if raw, exists := part["inlineData"]; exists && len(raw) > 0 && string(raw) != "null" {
++				inlineKey = "inlineData"
++				rawInline = raw
++			} else if raw, exists := part["inline_data"]; exists && len(raw) > 0 && string(raw) != "null" {
++				inlineKey = "inline_data"
++				rawInline = raw
++			}
++			if inlineKey == "" {
++				continue
++			}
++			var inline struct {
++				MimeType      string `json:"mimeType"`
++				MimeTypeSnake string `json:"mime_type"`
++				Data          string `json:"data"`
++			}
++			if err := json.Unmarshal(rawInline, &inline); err != nil {
++				return nil, nil, fmt.Errorf("candidate %d part %d: %w", ci, pi, err)
++			}
++			mimeType := strings.TrimSpace(inline.MimeType)
++			if mimeType == "" {
++				mimeType = strings.TrimSpace(inline.MimeTypeSnake)
++			}
++			b64 := strings.TrimSpace(inline.Data)
++			if b64 == "" {
++				continue
++			}
++			if mimeType != "" && !strings.HasPrefix(strings.ToLower(mimeType), "image/") && !strings.EqualFold(mimeType, "application/octet-stream") {
++				continue
++			}
++			imgBytes, err := decodeApifooGeminiBase64(b64)
++			if err != nil {
++				return nil, nil, fmt.Errorf("candidate %d part %d: decode image: %w", ci, pi, err)
++			}
++			ext, isImg := apifooAsyncImageExt(imgBytes)
++			if !isImg {
++				if mimeType == "" {
++					continue
++				}
++				return nil, nil, fmt.Errorf("candidate %d part %d: payload is not a supported image", ci, pi)
++			}
++			name := fmt.Sprintf("%s-%d.%s", id, imgIdx, ext)
++			imgIdx++
++			if err := os.WriteFile(filepath.Join(dir, name), imgBytes, 0o640); err != nil {
++				return nil, nil, err
++			}
++			publicURL := mediaBase + "/" + name
++			detectedMIME := http.DetectContentType(imgBytes)
++			fileDataRaw, err := json.Marshal(map[string]string{
++				"mimeType": detectedMIME,
++				"fileUri":  publicURL,
++			})
++			if err != nil {
++				return nil, nil, err
++			}
++			delete(part, inlineKey)
++			part["fileData"] = fileDataRaw
++			parts[pi] = part
++			partsChanged = true
++			changed = true
++			if isThought {
++				thoughtOutputs = append(thoughtOutputs, apifooGeminiOutput{URL: publicURL, MimeType: detectedMIME})
++			} else {
++				outputs = append(outputs, apifooGeminiOutput{URL: publicURL, MimeType: detectedMIME})
++			}
++		}
++		if partsChanged {
++			newParts, err := json.Marshal(parts)
++			if err != nil {
++				return nil, nil, err
++			}
++			content["parts"] = newParts
++			newContent, err := json.Marshal(content)
++			if err != nil {
++				return nil, nil, err
++			}
++			cand["content"] = newContent
++			candidates[ci] = cand
++		}
++	}
++	if changed {
++		rewritten, err := json.Marshal(candidates)
++		if err != nil {
++			return nil, nil, err
++		}
++		envelope["candidates"] = rewritten
++	}
++	out, err := json.Marshal(envelope)
++	if err != nil {
++		return nil, nil, err
++	}
++	if len(outputs) == 0 && len(thoughtOutputs) > 0 {
++		outputs = thoughtOutputs
++	}
++	return out, outputs, nil
++}
++
++func apifooGeminiErrorOnly(body []byte) bool {
++	var env struct {
++		Candidates []json.RawMessage `json:"candidates"`
++		Error      json.RawMessage   `json:"error"`
++	}
++	if json.Unmarshal(body, &env) != nil {
++		return false
++	}
++	e := bytes.TrimSpace(env.Error)
++	return len(env.Candidates) == 0 && len(e) > 0 && !bytes.Equal(e, []byte("null"))
++}
++
++func apifooGeminiExtractOpError(httpStatus int, body []byte) *apifooGeminiOpError {
++	msg := "generation operation failed"
++	rpcStatus := apifooGeminiRPCStatus(httpStatus)
++	if json.Valid(body) {
++		var env struct {
++			Error struct {
++				Code    int    `json:"code"`
++				Status  string `json:"status"`
++				Message string `json:"message"`
++			} `json:"error"`
++		}
++		if json.Unmarshal(body, &env) == nil && strings.TrimSpace(env.Error.Message) != "" {
++			cand := strings.TrimSpace(env.Error.Message)
++			low := strings.ToLower(cand)
++			if !strings.Contains(low, "apikl") && !strings.Contains(low, "kuaiai") && !strings.Contains(low, "yy2img") && !strings.Contains(low, "r2.cloudflarestorage") {
++				msg = cand
++			}
++			if strings.TrimSpace(env.Error.Status) != "" {
++				rpcStatus = strings.TrimSpace(env.Error.Status)
++			}
++		}
++	}
++	return &apifooGeminiOpError{
++		Code:    httpStatus,
++		Status:  rpcStatus,
++		Message: msg,
++	}
++}
++
++func isApifooGeminiAsyncImageModel(model string) bool {
++	m := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
++	if m == "" {
++		return false
++	}
++	return strings.Contains(m, "banana") || strings.HasSuffix(m, "-image") || strings.Contains(m, "-image-")
++}
++
++func apifooGeminiBodyAsksForImage(body []byte) bool {
++	if len(body) == 0 || !json.Valid(body) {
++		return false
++	}
++	var env map[string]json.RawMessage
++	if json.Unmarshal(body, &env) != nil {
++		return false
++	}
++	for _, cfgKey := range []string{"generationConfig", "generation_config"} {
++		rawCfg, exists := env[cfgKey]
++		if !exists {
++			continue
++		}
++		var cfg map[string]json.RawMessage
++		if json.Unmarshal(rawCfg, &cfg) != nil {
++			continue
++		}
++		for _, modKey := range []string{"responseModalities", "response_modalities"} {
++			rawMod, ok := cfg[modKey]
++			if !ok {
++				continue
++			}
++			var mods []any
++			if json.Unmarshal(rawMod, &mods) != nil {
++				continue
++			}
++			for _, m := range mods {
++				switch v := m.(type) {
++				case string:
++					if strings.EqualFold(strings.TrimSpace(v), "IMAGE") {
++						return true
++					}
++				case float64:
++					if v == 2 {
++						return true
++					}
++				}
++			}
++		}
++	}
++	return false
++}
++
++func decodeApifooGeminiBase64(s string) ([]byte, error) {
++	cleaned := strings.NewReplacer("\r", "", "\n", "", " ", "", "\t", "").Replace(s)
++	if data, err := base64.StdEncoding.DecodeString(cleaned); err == nil {
++		return data, nil
++	}
++	if data, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(cleaned, "=")); err == nil {
++		return data, nil
++	}
++	return base64.URLEncoding.DecodeString(cleaned)
++}
+diff --git a/controller/apifoo_async_gemini_test.go b/controller/apifoo_async_gemini_test.go
+new file mode 100644
+index 000000000..ff22968ee
+--- /dev/null
++++ b/controller/apifoo_async_gemini_test.go
+@@ -0,0 +1,342 @@
++package controller
++
++import (
++	"encoding/base64"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/gin-gonic/gin"
++)
++
++func setupGeminiOpTestEnv(t *testing.T, relay func(*gin.Context)) (*gin.Engine, string, map[string]*apifooGeminiOpRecord, *sync.Mutex) {
++	t.Helper()
++	dir := t.TempDir()
++	t.Setenv("APIFOO_ASYNC_IMAGE", "true")
++	t.Setenv("APIFOO_ASYNC_IMAGE_DIR", dir)
++	t.Setenv("APIFOO_ASYNC_IMAGE_PUBLIC_BASE", "https://api.foo/v1/images/files")
++
++	origRedis := common.RedisEnabled
++	common.RedisEnabled = true
++	origSave, origGet, origRelay := apifooGeminiOpStoreSave, apifooGeminiOpStoreGet, apifooAsyncGeminiRelay
++	t.Cleanup(func() {
++		deadline := time.Now().Add(3 * time.Second)
++		for apifooAsyncImageRunning() > 0 && time.Now().Before(deadline) {
++			time.Sleep(5 * time.Millisecond)
++		}
++		common.RedisEnabled = origRedis
++		apifooGeminiOpStoreSave = origSave
++		apifooGeminiOpStoreGet = origGet
++		apifooAsyncGeminiRelay = origRelay
++	})
++
++	var mu sync.Mutex
++	store := map[string]*apifooGeminiOpRecord{}
++	apifooGeminiOpStoreSave = func(rec *apifooGeminiOpRecord) error {
++		mu.Lock()
++		defer mu.Unlock()
++		cp := *rec
++		store[rec.ID] = &cp
++		return nil
++	}
++	apifooGeminiOpStoreGet = func(id string) (*apifooGeminiOpRecord, error) {
++		mu.Lock()
++		defer mu.Unlock()
++		rec, ok := store[id]
++		if !ok {
++			return nil, errApifooAsyncImageNotFound
++		}
++		cp := *rec
++		return &cp, nil
++	}
++	if relay != nil {
++		apifooAsyncGeminiRelay = relay
++	}
++
++	gin.SetMode(gin.TestMode)
++	r := gin.New()
++	r.Use(func(c *gin.Context) {
++		if u := c.GetHeader("X-Test-User"); u != "" {
++			if u == "7" {
++				c.Set("id", 7)
++			} else if u == "8" {
++				c.Set("id", 8)
++			}
++		} else {
++			c.Set("id", 7)
++		}
++		if tok := c.GetHeader("X-Test-Token"); tok != "" {
++			if tok == "11" {
++				c.Set("token_id", 11)
++			} else if tok == "12" {
++				c.Set("token_id", 12)
++			}
++		} else {
++			c.Set("token_id", 11)
++		}
++		c.Next()
++	})
++	r.GET("/v1beta/media/:name", ApifooAsyncGeminiMedia)
++	r.GET("/v1beta/operations/:op_id", ApifooAsyncImageTaskAuthCompat, ApifooAsyncGeminiGet)
++	g := r.Group("/v1beta")
++	g.Use(ApifooAsyncGeminiRoute)
++	g.POST("/models/*path", func(c *gin.Context) {
++		if c.GetBool("apifoo_async_gemini") {
++			ApifooAsyncGeminiSubmit(c)
++			return
++		}
++		c.JSON(http.StatusOK, gin.H{"sync": true})
++	})
++	return r, dir, store, &mu
++}
++
++func TestApifooAsyncGemini_RouteGates(t *testing.T) {
++	r, _, _, _ := setupGeminiOpTestEnv(t, func(c *gin.Context) {
++		c.Data(http.StatusOK, "application/json", []byte(`{"candidates":[]}`))
++	})
++
++	cases := []struct {
++		name string
++		path string
++		body string
++		want int
++	}{
++		{"sync untouched", "/v1beta/models/gemini-3.8-flash:generateContent", `{"contents":[]}`, http.StatusOK},
++		{"text model rejected", "/v1beta/models/gemini-3.8-flash:asyncGenerateContent", `{"contents":[]}`, http.StatusBadRequest},
++		{"text model with IMAGE modality accepted", "/v1beta/models/gemini-3.8-flash:asyncGenerateContent", `{"generationConfig":{"responseModalities":["IMAGE"]}}`, http.StatusAccepted},
++		{"banana model accepted", "/v1beta/models/gemini-nano-banana-3:asyncGenerateContent", `{"contents":[{"parts":[{"text":"hi"}]}]}`, http.StatusAccepted},
++		{"flash image accepted", "/v1beta/models/gemini-3.1-flash-image:asyncGenerateContent", `{"contents":[{"parts":[{"text":"hi"}]}]}`, http.StatusAccepted},
++		{"invalid json rejected", "/v1beta/models/gemini-nano-banana-3:asyncGenerateContent", `{bad`, http.StatusBadRequest},
++	}
++	for _, tc := range cases {
++		w := httptest.NewRecorder()
++		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
++		req.Header.Set("Content-Type", "application/json")
++		r.ServeHTTP(w, req)
++		if w.Code != tc.want {
++			t.Fatalf("%s: got %d want %d body=%s", tc.name, w.Code, tc.want, w.Body.String())
++		}
++	}
++}
++
++func TestApifooAsyncGemini_EndToEndMediaAndAuth(t *testing.T) {
++	pngBytes := apifooTestPNG(t)
++	b64 := base64.StdEncoding.EncodeToString(pngBytes)
++
++	var mu sync.Mutex
++	var gotPath, gotParam, gotBody string
++	r, dir, _, _ := setupGeminiOpTestEnv(t, func(c *gin.Context) {
++		st, _ := common.GetBodyStorage(c); b, _ := st.Bytes()
++		mu.Lock()
++		gotPath = c.Request.URL.Path
++		gotParam = c.Param("path")
++		gotBody = string(b)
++		mu.Unlock()
++		c.Data(http.StatusOK, "application/json", []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"done"},{"inlineData":{"mimeType":"image/png","data":"`+b64+`"}},{"inline_data":{"mime_type":"image/png","data":"`+b64+`"}}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":1290}}`))
++	})
++
++	reqBody := `{"contents":[{"parts":[{"text":"a cute orange cat"}]}],"generationConfig":{"imageConfig":{"aspectRatio":"16:9","imageSize":"4K"}}}`
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-nano-banana-3:asyncGenerateContent", strings.NewReader(reqBody))
++	req.Header.Set("Content-Type", "application/json")
++	r.ServeHTTP(w, req)
++	if w.Code != http.StatusAccepted {
++		t.Fatalf("submit got %d: %s", w.Code, w.Body.String())
++	}
++	var sub struct {
++		Name        string `json:"name"`
++		OperationID string `json:"operation_id"`
++		Done        bool   `json:"done"`
++		State       string `json:"state"`
++	}
++	if err := json.Unmarshal(w.Body.Bytes(), &sub); err != nil || !strings.HasPrefix(sub.OperationID, "gimg_") || sub.Done || sub.State != "RUNNING" {
++		t.Fatalf("bad submit payload: %s", w.Body.String())
++	}
++	if w.Header().Get("Location") != "/v1beta/operations/"+sub.OperationID {
++		t.Fatalf("unexpected Location: %q", w.Header().Get("Location"))
++	}
++
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		pw := httptest.NewRecorder()
++		preq := httptest.NewRequest(http.MethodGet, "/v1beta/operations/"+sub.OperationID, nil)
++		preq.Header.Set("x-goog-api-key", "sk-test")
++		r.ServeHTTP(pw, preq)
++		if pw.Code != http.StatusOK {
++			t.Fatalf("poll got %d: %s", pw.Code, pw.Body.String())
++		}
++		var op struct {
++			Done     bool                 `json:"done"`
++			State    string               `json:"state"`
++			Outputs  []apifooGeminiOutput `json:"outputs"`
++			Response json.RawMessage      `json:"response"`
++		}
++		_ = json.Unmarshal(pw.Body.Bytes(), &op)
++		if op.Done {
++			if op.State != "SUCCEEDED" {
++				t.Fatalf("expected SUCCEEDED, got %s: %s", op.State, pw.Body.String())
++			}
++			mu.Lock()
++			sp, spar, sb := gotPath, gotParam, gotBody
++			mu.Unlock()
++			if sp != "/v1beta/models/gemini-nano-banana-3:generateContent" || spar != "/gemini-nano-banana-3:generateContent" || sb != reqBody {
++				t.Fatalf("relay saw unexpected request: path=%q param=%q body=%q", sp, spar, sb)
++			}
++			if len(op.Outputs) != 2 || !strings.HasPrefix(op.Outputs[0].URL, "https://api.foo/v1beta/media/"+sub.OperationID+"-0.png") {
++				t.Fatalf("unexpected outputs: %+v", op.Outputs)
++			}
++			if strings.Contains(string(op.Response), b64) || strings.Contains(string(op.Response), `"inlineData"`) {
++				t.Fatalf("base64 leaked into response: %s", string(op.Response))
++			}
++
++			// Download media files
++			for _, idx := range []string{"0", "1"} {
++				fw := httptest.NewRecorder()
++				r.ServeHTTP(fw, httptest.NewRequest(http.MethodGet, "/v1beta/media/"+sub.OperationID+"-"+idx+".png", nil))
++				if fw.Code != http.StatusOK || string(fw.Body.Bytes()) != string(pngBytes) {
++					t.Fatalf("media %s download mismatch: %d len=%d", idx, fw.Code, fw.Body.Len())
++				}
++			}
++
++			// Another token cannot inspect this operation
++			ow := httptest.NewRecorder()
++			oreq := httptest.NewRequest(http.MethodGet, "/v1beta/operations/"+sub.OperationID, nil)
++			oreq.Header.Set("X-Test-Token", "12")
++			r.ServeHTTP(ow, oreq)
++			if ow.Code != http.StatusNotFound {
++				t.Fatalf("other token got %d want 404", ow.Code)
++			}
++
++			// Cleaner removes expired gimg_* files
++			oldFile := filepath.Join(dir, sub.OperationID+"-0.png")
++			past := time.Now().Add(-26 * time.Hour)
++			_ = os.Chtimes(oldFile, past, past)
++			if removed := apifooAsyncImageCleanDir(dir, time.Now()); removed < 1 {
++				t.Fatalf("expected cleaner to remove expired gimg file")
++			}
++			return
++		}
++		time.Sleep(15 * time.Millisecond)
++	}
++	t.Fatalf("operation did not finish in time")
++}
++
++func TestApifooAsyncGemini_ErrorOnly2xxFails(t *testing.T) {
++	r, _, _, _ := setupGeminiOpTestEnv(t, func(c *gin.Context) {
++		c.Data(http.StatusOK, "application/json", []byte(`{"error":{"code":500,"status":"INTERNAL","message":"boom"}}`))
++	})
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-nano-banana-3:asyncGenerateContent", strings.NewReader(`{"contents":[]}`))
++	req.Header.Set("Content-Type", "application/json")
++	r.ServeHTTP(w, req)
++	if w.Code != http.StatusAccepted {
++		t.Fatalf("submit got %d", w.Code)
++	}
++	var sub struct{ OperationID string `json:"operation_id"` }
++	_ = json.Unmarshal(w.Body.Bytes(), &sub)
++
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		pw := httptest.NewRecorder()
++		r.ServeHTTP(pw, httptest.NewRequest(http.MethodGet, "/v1beta/operations/"+sub.OperationID, nil))
++		var op struct {
++			Done  bool                 `json:"done"`
++			State string               `json:"state"`
++			Error *apifooGeminiOpError `json:"error"`
++		}
++		_ = json.Unmarshal(pw.Body.Bytes(), &op)
++		if op.Done {
++			if op.State != "FAILED" || op.Error == nil || op.Error.Message != "boom" {
++				t.Fatalf("expected FAILED boom, got %s", pw.Body.String())
++			}
++			return
++		}
++		time.Sleep(15 * time.Millisecond)
++	}
++	t.Fatalf("operation did not fail in time")
++}
++
++func TestApifooAsyncImageTaskAuthCompat(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	r := gin.New()
++	r.GET("/t", ApifooAsyncImageTaskAuthCompat, func(c *gin.Context) {
++		c.String(http.StatusOK, c.GetHeader("Authorization"))
++	})
++	w1 := httptest.NewRecorder()
++	req1 := httptest.NewRequest(http.MethodGet, "/t", nil)
++	req1.Header.Set("x-goog-api-key", "sk-g")
++	r.ServeHTTP(w1, req1)
++	if w1.Body.String() != "Bearer sk-g" {
++		t.Fatalf("x-goog-api-key failed: %q", w1.Body.String())
++	}
++	w2 := httptest.NewRecorder()
++	r.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/t?key=sk-q", nil))
++	if w2.Body.String() != "Bearer sk-q" {
++		t.Fatalf("query key failed: %q", w2.Body.String())
++	}
++}
++
++func TestApifooAsyncGemini_ThoughtSkipBigSigStripAndErrSanitize(t *testing.T) {
++	pngBytes := apifooTestPNG(t)
++	b64 := base64.StdEncoding.EncodeToString(pngBytes)
++	bigSig := strings.Repeat("Z", 20000)
++
++	r, _, _, _ := setupGeminiOpTestEnv(t, func(c *gin.Context) {
++		c.Data(http.StatusOK, "application/json", []byte(`{"candidates":[{"content":{"parts":[{"thought":true,"inlineData":{"mimeType":"image/png","data":"`+b64+`"}},{"inlineData":{"mimeType":"image/png","data":"`+b64+`"},"thoughtSignature":"`+bigSig+`"}]}}]}`))
++	})
++
++	// asyncStreamGenerateContent must return 400
++	sw := httptest.NewRecorder()
++	sreq := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-nano-banana-3:asyncStreamGenerateContent", strings.NewReader(`{"contents":[]}`))
++	sreq.Header.Set("Content-Type", "application/json")
++	r.ServeHTTP(sw, sreq)
++	if sw.Code != http.StatusBadRequest {
++		t.Fatalf("asyncStreamGenerateContent got %d want 400", sw.Code)
++	}
++
++	w := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-nano-banana-3:asyncGenerateContent", strings.NewReader(`{"contents":[]}`))
++	req.Header.Set("Content-Type", "application/json")
++	r.ServeHTTP(w, req)
++	if w.Code != http.StatusAccepted {
++		t.Fatalf("submit got %d", w.Code)
++	}
++	var sub struct{ OperationID string `json:"operation_id"` }
++	_ = json.Unmarshal(w.Body.Bytes(), &sub)
++
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		pw := httptest.NewRecorder()
++		r.ServeHTTP(pw, httptest.NewRequest(http.MethodGet, "/v1beta/operations/"+sub.OperationID, nil))
++		var op struct {
++			Done     bool                 `json:"done"`
++			State    string               `json:"state"`
++			Outputs  []apifooGeminiOutput `json:"outputs"`
++			Response json.RawMessage      `json:"response"`
++		}
++		_ = json.Unmarshal(pw.Body.Bytes(), &op)
++		if op.Done {
++			if len(op.Outputs) != 1 || !strings.HasSuffix(op.Outputs[0].URL, "-1.png") {
++				t.Fatalf("expected only final image (-1.png) in outputs, got %+v", op.Outputs)
++			}
++			if strings.Contains(string(op.Response), "thoughtSignature") {
++				t.Fatalf("oversized thoughtSignature was not stripped")
++			}
++			break
++		}
++		time.Sleep(15 * time.Millisecond)
++	}
++
++	// Error sanitization must never leak upstream/cross-site names
++	e := apifooGeminiExtractOpError(http.StatusBadGateway, []byte(`{"error":{"message":"dial apikl.ai failed"}}`))
++	if strings.Contains(strings.ToLower(e.Message), "apikl") {
++		t.Fatalf("cross-site name leaked in error message: %q", e.Message)
++	}
++}
 diff --git a/controller/apifoo_async_image.go b/controller/apifoo_async_image.go
 new file mode 100644
-index 000000000..6e80f90cd
+index 000000000..f25c262da
 --- /dev/null
 +++ b/controller/apifoo_async_image.go
-@@ -0,0 +1,1021 @@
+@@ -0,0 +1,1027 @@
 +package controller
 +
 +// apifoo async image tasks (api.foo patch apifoo-async-image).
@@ -444,6 +1724,11 @@ index 000000000..6e80f90cd
 +	// relay rebuilds its own from the copied bytes.
 +	taskCtx.Set(common.KeyBodyStorage, nil)
 +	taskCtx.Set(common.KeyRequestBody, body)
++	if len(taskCtx.Params) > 0 {
++		params := make(gin.Params, len(taskCtx.Params))
++		copy(params, taskCtx.Params)
++		taskCtx.Params = params
++	}
 +	taskCtx.Set("apifoo_async_image", true)
 +	return taskCtx, recorder, cancel
 +}
@@ -652,6 +1937,7 @@ index 000000000..6e80f90cd
 +		}
 +		task.mu.Unlock()
 +	}
++	apifooGeminiOpShutdownMark()
 +}
 +
 +// apifooAsyncImageFirstURL returns data[0].url of an Images API response, if any.
@@ -1033,7 +2319,7 @@ index 000000000..6e80f90cd
 +	}
 +	removed := 0
 +	for _, entry := range entries {
-+		if entry.IsDir() || !apifooAsyncImageFileName.MatchString(entry.Name()) {
++		if entry.IsDir() || (!apifooAsyncImageFileName.MatchString(entry.Name()) && !apifooGeminiMediaFileExpr.MatchString(entry.Name())) {
 +			continue
 +		}
 +		info, err := entry.Info()
@@ -1716,7 +3002,7 @@ index 000000000..d021146e7
 +	}
 +}
 diff --git a/main.go b/main.go
-index 5ac35f7ac..8591c0e5b 100644
+index 427cfb2f1..eb0790405 100644
 --- a/main.go
 +++ b/main.go
 @@ -256,6 +256,14 @@ func main() {
@@ -1734,19 +3020,19 @@ index 5ac35f7ac..8591c0e5b 100644
  
  	// SSE streams may run for minutes; give them time to finish before forced exit
  	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
-@@ -264,6 +272,7 @@ func main() {
- 	if err := srv.Shutdown(ctx); err != nil {
- 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+@@ -266,6 +274,7 @@ func main() {
+ 	} else if err := controller.WaitForAccountEmails(ctx); err != nil {
+ 		common.SysError(common.LogText("Timed out waiting for account emails during shutdown"))
  	}
 +	<-asyncImagesDone
  	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
  	if common.DataExportEnabled {
  		model.SaveQuotaDataCache()
 diff --git a/router/relay-router.go b/router/relay-router.go
-index ea907aceb..aaa464e6a 100644
+index ea907aceb..b06c42b36 100644
 --- a/router/relay-router.go
 +++ b/router/relay-router.go
-@@ -17,6 +17,15 @@ func SetRelayRouter(router *gin.Engine) {
+@@ -17,6 +17,18 @@ func SetRelayRouter(router *gin.Engine) {
  	router.Use(middleware.DecompressRequestMiddleware())
  	router.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
  	router.Use(middleware.StatsMiddleware())
@@ -1758,10 +3044,33 @@ index ea907aceb..aaa464e6a 100644
 +	// expired can still fetch what it paid for; disabled keys cannot), not
 +	// rate limited, no model, not billed.
 +	router.GET("/v1/images/tasks/:task_id", middleware.RouteTag("relay"), middleware.TokenAuthReadOnly(), controller.ApifooAsyncImageGet)
++	// apifoo async gemini operations (Google LRO style: :asyncGenerateContent -> /v1beta/operations/:op_id -> /v1beta/media/:name)
++	router.GET("/v1beta/media/:name", controller.ApifooAsyncGeminiMedia)
++	router.GET("/v1beta/operations/:op_id", middleware.RouteTag("relay"), controller.ApifooAsyncImageTaskAuthCompat, middleware.TokenAuthReadOnly(), controller.ApifooAsyncGeminiGet)
 +	setApifooAsyncImageRoutes(router)
  	// https://platform.openai.com/docs/api-reference/introduction
  	modelsRouter := router.Group("/v1/models")
  	modelsRouter.Use(middleware.RouteTag("relay"))
+@@ -208,6 +220,8 @@ func SetRelayRouter(router *gin.Engine) {
+ 			defaultPluginDispatcher.dispatch(c)
+ 		}
+ 	})
++	// apifoo async gemini: POST /v1beta/models/{model}:asyncGenerateContent
++	relayGeminiRouter.Use(controller.ApifooAsyncGeminiRoute)
+ 	relayGeminiRouter.Use(middleware.RouteTag("relay"))
+ 	relayGeminiRouter.Use(middleware.SystemPerformanceCheck())
+ 	relayGeminiRouter.Use(middleware.TokenAuth())
+@@ -216,6 +230,10 @@ func SetRelayRouter(router *gin.Engine) {
+ 	{
+ 		// Gemini API 路径格式: /v1beta/models/{model_name}:{action}
+ 		relayGeminiRouter.POST("/models/*path", func(c *gin.Context) {
++			if c.GetBool("apifoo_async_gemini") {
++				controller.ApifooAsyncGeminiSubmit(c)
++				return
++			}
+ 			controller.Relay(c, types.RelayFormatGemini)
+ 		})
+ 	}
 diff --git a/router/task-plugin-protocol-router.go b/router/task-plugin-protocol-router.go
 index 1b183b702..17a9b3b24 100644
 --- a/router/task-plugin-protocol-router.go

@@ -1,28 +1,17 @@
-From 724750ff717fd9c4a132e9ed5d4a1f7f8be48c68 Mon Sep 17 00:00:00 2001
+From 95943147664db8800c131da543a81e5dfc8512c1 Mon Sep 17 00:00:00 2001
 From: apifoo <ops@api.foo>
-Date: Wed, 9 Dec 2026 06:38:58 +0800
-Subject: [PATCH] =?UTF-8?q?apifoo-drain:=20=E5=AE=A2=E6=88=B7=E6=96=AD?=
- =?UTF-8?q?=E5=BC=80=E5=90=8E=E8=AF=BB=E5=AE=8C=E4=B8=8A=E6=B8=B8=E5=86=8D?=
- =?UTF-8?q?=E6=8C=89=E7=9C=9F=E5=AE=9E=E7=94=A8=E9=87=8F=E8=AE=A1=E8=B4=B9?=
- =?UTF-8?q?=EF=BC=88=E5=BC=80=E5=85=B3=20APIFOO=5FDRAIN=5FON=5FCLIENT=5FGO?=
- =?UTF-8?q?NE=EF=BC=8C=E5=90=8D=E5=8D=95=20APIFOO=5FDRAIN=5FHOSTS=EF=BC=89?=
-MIME-Version: 1.0
-Content-Type: text/plain; charset=UTF-8
-Content-Transfer-Encoding: 8bit
+Date: Fri, 18 Dec 2026 21:16:11 +0800
+Subject: [PATCH] apifoo: drain upstream stream on client disconnect (adapted
+ for v1.0.0-rc.53)
 
-12-09: StreamResult.Stop/Error treat a typed-nil *types.NewAPIError as no
-error. Stream handlers stop with their (intentionally nil) error variable,
-e.g. the Claude -> Responses handler after delivering response.failed when
-the upstream fails mid-stream; that nil pointer used to panic the data
-handler goroutine.
 ---
- .../claude/apifoo_responses_failed_test.go    |  69 ++++
+ .../claude/apifoo_responses_failed_test.go    |  74 ++++
  relay/helper/apifoo_nil_error.go              |  19 +
  relay/helper/apifoo_nil_error_test.go         |  41 +++
  relay/helper/stream_result.go                 |   2 +
  relay/helper/stream_scanner.go                | 180 ++++++++-
  relay/helper/stream_scanner_drain_test.go     | 345 ++++++++++++++++++
- 6 files changed, 646 insertions(+), 10 deletions(-)
+ 6 files changed, 651 insertions(+), 10 deletions(-)
  create mode 100644 relay/channel/claude/apifoo_responses_failed_test.go
  create mode 100644 relay/helper/apifoo_nil_error.go
  create mode 100644 relay/helper/apifoo_nil_error_test.go
@@ -30,10 +19,10 @@ handler goroutine.
 
 diff --git a/relay/channel/claude/apifoo_responses_failed_test.go b/relay/channel/claude/apifoo_responses_failed_test.go
 new file mode 100644
-index 000000000..d8ec7686c
+index 000000000..9f6d2d87d
 --- /dev/null
 +++ b/relay/channel/claude/apifoo_responses_failed_test.go
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,74 @@
 +package claude
 +
 +import (
@@ -95,7 +84,12 @@ index 000000000..d8ec7686c
 +				ThinkingContentInfo: relaycommon.ThinkingContentInfo{IsFirstThinkingContent: true},
 +			}
 +			_, apiErr := ClaudeResponsesStreamHandler(c, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: pr}, info)
-+			require.Nil(t, apiErr)
++			if name == "error event" {
++				require.Nil(t, apiErr)
++			} else {
++				// v1.0.0-rc.53 (#8550): 无可见输出时发送 response.failed 并返回 skip-retry 错误以便退还预扣
++				require.NotNil(t, apiErr)
++			}
 +			require.NotNil(t, info.StreamStatus)
 +			assert.NotEqual(t, relaycommon.StreamEndReasonPanic, info.StreamStatus.EndReason, "end_error=%v", info.StreamStatus.EndError)
 +			assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.EndReason)
@@ -196,7 +190,7 @@ index 4657ca1f8..0fc4d0253 100644
  	r.status.SetEndReason(relaycommon.StreamEndReasonHandlerStop, err)
  	r.stopped = true
 diff --git a/relay/helper/stream_scanner.go b/relay/helper/stream_scanner.go
-index 61ef672e0..f02370467 100644
+index 32d4e7282..6d70755eb 100644
 --- a/relay/helper/stream_scanner.go
 +++ b/relay/helper/stream_scanner.go
 @@ -7,8 +7,10 @@ import (
@@ -210,9 +204,9 @@ index 61ef672e0..f02370467 100644
  	"time"
  
  	"github.com/QuantumNous/new-api/common"
-@@ -132,6 +134,16 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
- 	// 无条件新建 StreamStatus
- 	info.StreamStatus = relaycommon.NewStreamStatus()
+@@ -164,6 +166,16 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 	receivedBefore := info.ReceivedResponseCount
+ 	var nonEventText strings.Builder
  
 +	// [apifoo-drain] 客户真实连接的 context。开关打开时，下游各处写入看到的是
 +	// 不会被取消的 context，客户断开由本函数自己盯，断开后继续读完上游拿用量计费。
@@ -227,7 +221,7 @@ index 61ef672e0..f02370467 100644
  	ctx, cancel := context.WithCancel(context.Background())
  
  	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
-@@ -193,6 +205,17 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -225,6 +237,17 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  	copyCodexSSEHeaders(c, resp)
  	SetEventStreamHeaders(c)
  
@@ -245,7 +239,7 @@ index 61ef672e0..f02370467 100644
  	ctx = context.WithValue(ctx, "stop_chan", stopChan)
  
  	// Handle ping data sending with improved error handling
-@@ -233,7 +256,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -265,7 +288,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  					return
  				case <-stopChan:
  					return
@@ -254,7 +248,7 @@ index 61ef672e0..f02370467 100644
  					// 监听客户端断开连接
  					return
  				case <-pingTimeout.C:
-@@ -339,18 +362,54 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -381,21 +404,57 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  	})
  
  	// 主循环等待完成或超时
@@ -311,6 +305,9 @@ index 61ef672e0..f02370467 100644
  	}
  
  	cleanup()
+ 	if info.ReceivedResponseCount == receivedBefore {
+ 		info.StreamStatus.MarkNoEvent(strings.ToValidUTF8(nonEventText.String(), ""), c.Writer.Size())
+ 	}
 +	// [apifoo-drain] 放在 cleanup（等所有协程退出）之后再读 ReceivedResponseCount，避免和扫描协程竞争
 +	if dw != nil && dw.isGone() {
 +		logger.LogInfo(c, common.LogText("client gone, upstream drained: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
@@ -318,7 +315,7 @@ index 61ef672e0..f02370467 100644
  	// All stream goroutines have joined. Done from a successfully delivered
  	// protocol completion can now correct a cancellation that won while its
  	// callback was still running. Bare EOF and failed writes never qualify.
-@@ -366,3 +425,104 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -411,3 +470,104 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  		logger.LogError(c, common.LogText("stream ended: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
  	}
  }

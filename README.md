@@ -20,6 +20,7 @@ git apply ../apifoo-group-price.patch
 git apply ../apifoo-async-image.patch
 git apply ../apifoo-alpha-search.patch
 git apply ../apifoo-reasoning-usage.patch
+git apply ../apifoo-sse-error-partial-usage.patch
 printf '%s' "<version>" > VERSION
 docker build -t new-api-patched .
 ```
@@ -107,6 +108,24 @@ Bills reasoning tokens as output: some upstreams (e.g. xAI / Grok) report only t
 - Only when `reasoning_tokens` > 0 and `total_tokens` equals exactly prompt + `completion_tokens` + reasoning are the reasoning tokens added to the billed completion tokens. Standard OpenAI usage (reasoning already inside `completion_tokens`) never matches, so it is unaffected.
 - Only the usage used for billing changes; the response returned to the client is untouched. Applies to streaming and non-streaming requests.
 - Changes: new file `relay/channel/openai/apifoo_reasoning_usage.go` (plus a test); one extra call in `relay/channel/openai/usage.go`.
+
+### apifoo-sse-error-partial-usage.patch
+
+Claude SSE 流内报错保计费：当 Claude 上游在 SSE 流里已经下发 `message_start`（含 `input_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens` 等非零用量）后，在尚未向客户端输出正文前又中途返回 `event: error`（如 `upstream_error` / `api_error` / `overloaded_error`）时，官方按 `!started` / `!hasOutput` 退回预扣、记 0 计费。如果上游已经为缓存写入/输入扣费，中转站就会白赔。
+
+- 仅当错误来自 Claude 上游 `event: error`（`error_type == claude_error`）且已观测到非零 Claude 用量（输入、输出、缓存读、缓存写 5m/1h 任一 > 0）时生效；客户端写失败、JSON 解析损坏、传输超时等保持官方原样。
+- 保留上游已报告的精确用量照常计费（不跑本地文本估算，避免把被过滤的 thinking 虚增进输出）、向客户端透传一次错误帧、显式跳过重试且不触发渠道自动禁用；`logs.other.stream_status` 仍记录 `response_status: "failed"` 便于排查。
+- 尚未观测到任何 token 前报错（如首帧 `event: error`、`ping` 后报错、或 `message_start` 全 0 token 后报错）仍保持官方原样 0 计费与 failover/重试。
+- 覆盖 Claude 原生 `/v1/messages`、OpenAI Chat 兼容 `/v1/chat/completions`、OpenAI Responses `/v1/responses`、Gemini 兼容、AWS Bedrock 流式及 `apifoo-drain` 断开续读协同。
+- 改动：新文件 `relay/channel/claude/apifoo_sse_error_partial_usage.go`（另加测试），`relay/channel/claude/relay-claude.go` 与 `relay/channel/claude/relay_responses.go` 收尾判断。
+
+Bill observed Claude stream usage on mid-stream SSE errors: when a Claude upstream sends `message_start` with non-zero usage (such as `input_tokens`, `cache_creation_input_tokens`, or `cache_read_input_tokens`) and then emits an SSE `event: error` before visible output is delivered, upstream New API refunds the request (`!started` / `!hasOutput`). When upstream relays bill for those cache writes/reads, the gateway absorbs the loss.
+
+- Applies only when the error is a Claude upstream error event (`error_type == claude_error`) and non-zero Claude usage has already been observed; client write failures, malformed JSON frames, and transport errors keep upstream behavior.
+- Bills the exact upstream-reported usage without running local text estimation, forwards a single protocol error event to the client, marks the error skip-retry (preventing retries and automatic channel disabling), and preserves `stream_status.response_status = "failed"` in the log metadata.
+- Errors before any token is observed (first-frame errors, errors after `ping`, or all-zero `message_start` usage) remain unbilled and eligible for failover/retry.
+- Covers Claude `/v1/messages`, OpenAI Chat `/v1/chat/completions`, OpenAI Responses `/v1/responses`, Gemini-compat streams, AWS Bedrock streams, and `apifoo-drain` client-disconnect draining.
+- Changes: new file `relay/channel/claude/apifoo_sse_error_partial_usage.go` (plus tests), and stream-finish handling in `relay/channel/claude/relay-claude.go` and `relay/channel/claude/relay_responses.go`.
 
 ## 许可证 · License
 
