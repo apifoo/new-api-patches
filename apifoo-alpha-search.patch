@@ -1,14 +1,14 @@
-From 064a25da1c7bec1308e0ee018e7886c97f4db365 Mon Sep 17 00:00:00 2001
+From 6ac32fc5fdc70ddc83bf20bf8e4bf05647197628 Mon Sep 17 00:00:00 2001
 From: apifoo <ops@api.foo>
-Date: Wed, 9 Dec 2026 06:38:58 +0800
-Subject: [PATCH] apifoo-alpha-search: allow /v1/alpha/search on OpenAI-type
- channels whose host is in APIFOO_ALPHA_SEARCH_HOSTS
+Date: Thu, 24 Dec 2026 00:53:18 +0800
+Subject: [PATCH] apifoo-alpha-search: cache parsed APIFOO_ALPHA_SEARCH_HOSTS
+ atomically
 
 ---
  relay/alpha_search_handler.go     |   3 +-
- relay/apifoo_alpha_search.go      |  45 ++++++++++
+ relay/apifoo_alpha_search.go      |  94 +++++++++++++++++++++
  relay/apifoo_alpha_search_test.go | 132 ++++++++++++++++++++++++++++++
- 3 files changed, 179 insertions(+), 1 deletion(-)
+ 3 files changed, 228 insertions(+), 1 deletion(-)
  create mode 100644 relay/apifoo_alpha_search.go
  create mode 100644 relay/apifoo_alpha_search_test.go
 
@@ -28,10 +28,10 @@ index 73f285637..cc95dd93d 100644
  				errors.New("channel does not support /v1/alpha/search"),
 diff --git a/relay/apifoo_alpha_search.go b/relay/apifoo_alpha_search.go
 new file mode 100644
-index 000000000..186cd8098
+index 000000000..a3b846f7d
 --- /dev/null
 +++ b/relay/apifoo_alpha_search.go
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,94 @@
 +package relay
 +
 +// apifoo-alpha-search：让「OpenAI 类型、地址在 APIFOO_ALPHA_SEARCH_HOSTS 名单里」的渠道也能转发
@@ -48,19 +48,69 @@ index 000000000..186cd8098
 +	"net/url"
 +	"os"
 +	"strings"
++	"sync/atomic"
 +
 +	"github.com/QuantumNous/new-api/constant"
 +	relaycommon "github.com/QuantumNous/new-api/relay/common"
 +)
 +
++type apifooAlphaSearchHostSnap struct {
++	raw   string
++	hosts []string
++}
++
++var apifooAlphaSearchCache atomic.Pointer[apifooAlphaSearchHostSnap]
++
++func init() {
++	raw := os.Getenv("APIFOO_ALPHA_SEARCH_HOSTS")
++	apifooAlphaSearchCache.Store(&apifooAlphaSearchHostSnap{
++		raw:   raw,
++		hosts: apifooParseHostList(raw),
++	})
++}
++
++func apifooParseHostList(list string) []string {
++	if strings.TrimSpace(list) == "" {
++		return nil
++	}
++	var hosts []string
++	for _, h := range strings.Split(list, ",") {
++		h = strings.Trim(strings.ToLower(strings.TrimSpace(h)), ".")
++		if h != "" {
++			hosts = append(hosts, h)
++		}
++	}
++	return hosts
++}
++
++func apifooAlphaSearchHosts() []string {
++	raw := os.Getenv("APIFOO_ALPHA_SEARCH_HOSTS")
++	if snap := apifooAlphaSearchCache.Load(); snap != nil && snap.raw == raw {
++		return snap.hosts
++	}
++	hosts := apifooParseHostList(raw)
++	apifooAlphaSearchCache.Store(&apifooAlphaSearchHostSnap{
++		raw:   raw,
++		hosts: hosts,
++	})
++	return hosts
++}
++
 +func apifooAlphaSearchAllowed(info *relaycommon.RelayInfo) bool {
 +	if info == nil || info.ChannelMeta == nil || info.ChannelType != constant.ChannelTypeOpenAI {
 +		return false
 +	}
-+	return apifooHostInList(info.ChannelBaseUrl, os.Getenv("APIFOO_ALPHA_SEARCH_HOSTS"))
++	return apifooHostMatches(info.ChannelBaseUrl, apifooAlphaSearchHosts())
 +}
 +
 +func apifooHostInList(baseURL, list string) bool {
++	return apifooHostMatches(baseURL, apifooParseHostList(list))
++}
++
++func apifooHostMatches(baseURL string, hosts []string) bool {
++	if len(hosts) == 0 {
++		return false
++	}
 +	u, err := url.Parse(strings.TrimSpace(baseURL))
 +	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
 +		return false
@@ -69,9 +119,8 @@ index 000000000..186cd8098
 +	if host == "" {
 +		return false
 +	}
-+	for _, h := range strings.Split(list, ",") {
-+		h = strings.Trim(strings.ToLower(strings.TrimSpace(h)), ".")
-+		if h != "" && (host == h || strings.HasSuffix(host, "."+h)) {
++	for _, h := range hosts {
++		if host == h || strings.HasSuffix(host, "."+h) {
 +			return true
 +		}
 +	}

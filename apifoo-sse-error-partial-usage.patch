@@ -1,31 +1,36 @@
-From 149d6380e79a41e3007001223796ebbac062667b Mon Sep 17 00:00:00 2001
+From a9ae51ea5c4548506107e9a1a23eda4853a0b3f0 Mon Sep 17 00:00:00 2001
 From: apifoo <ops@api.foo>
-Date: Mon, 21 Dec 2026 11:07:07 +0800
-Subject: [PATCH] apifoo-sse-error-partial-usage: bill observed Claude stream
- usage on mid-stream SSE error
+Date: Thu, 24 Dec 2026 00:57:12 +0800
+Subject: [PATCH] apifoo-sse-error-partial-usage: emit Responses error frames
+ on !handled fallback, drop dead SkipRetry
 
 ---
- .../claude/apifoo_sse_error_partial_usage.go  |  63 ++++
- .../apifoo_sse_error_partial_usage_test.go    | 325 ++++++++++++++++++
- relay/channel/claude/relay-claude.go          |  16 +-
+ .../claude/apifoo_sse_error_partial_usage.go  | 116 ++++++
+ .../apifoo_sse_error_partial_usage_test.go    | 358 ++++++++++++++++++
+ relay/channel/claude/relay-claude.go          |  13 +-
  relay/channel/claude/relay_claude_test.go     |  11 +-
  relay/channel/claude/relay_responses.go       |  20 +-
- 5 files changed, 424 insertions(+), 11 deletions(-)
+ 5 files changed, 507 insertions(+), 11 deletions(-)
  create mode 100644 relay/channel/claude/apifoo_sse_error_partial_usage.go
  create mode 100644 relay/channel/claude/apifoo_sse_error_partial_usage_test.go
 
 diff --git a/relay/channel/claude/apifoo_sse_error_partial_usage.go b/relay/channel/claude/apifoo_sse_error_partial_usage.go
 new file mode 100644
-index 000000000..dcbca3262
+index 000000000..484cee4bc
 --- /dev/null
 +++ b/relay/channel/claude/apifoo_sse_error_partial_usage.go
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,116 @@
 +package claude
 +
 +import (
++	"encoding/json"
++	"strings"
++
++	"github.com/QuantumNous/new-api/common"
 +	"github.com/QuantumNous/new-api/relaykit/dto"
 +	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 +	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/gin-gonic/gin"
 +)
 +
 +// apifooIsClaudeUpstreamError reports whether err originated from a Claude
@@ -83,12 +88,60 @@ index 000000000..dcbca3262
 +		claudeInfo.Usage.BillingUsage.Estimated = false
 +	}
 +}
++
++// apifooSendResponsesErrorEvents emits protocol-compliant OpenAI Responses SSE
++// error + response.failed frames when FailResponsesStream returns !handled on a
++// billed partial-usage stream (avoiding helper.StreamErrorData which short-circuits
++// once StreamStatus.ResponseFailed() is already true).
++func apifooSendResponsesErrorEvents(c *gin.Context, stream *Stream, apiErr *types.NewAPIError) *types.NewAPIError {
++	if c == nil || stream == nil {
++		return nil
++	}
++	code := "server_error"
++	message := "upstream response stream failed"
++	if apiErr != nil {
++		if masked := strings.TrimSpace(apiErr.MaskSensitiveError(common.UpstreamAddresses(c)...)); masked != "" {
++			message = masked
++		}
++	}
++	errEvent := relayconvert.ChatToResponsesStreamEvent{
++		Type: "error",
++		Payload: dto.ResponsesStreamResponse{
++			Type:    "error",
++			Code:    code,
++			Message: message,
++		},
++	}
++	if err := stream.sendResponsesEvent(c, errEvent); err != nil {
++		return err
++	}
++	failedResp := &dto.OpenAIResponsesResponse{
++		ID:        stream.ResponseId,
++		Object:    "response",
++		CreatedAt: dto.IntValue(stream.Created),
++		Status:    json.RawMessage(`"failed"`),
++		Model:     stream.Model,
++		Output:    []dto.ResponsesOutput{},
++		Error: map[string]any{
++			"code":    code,
++			"message": message,
++		},
++	}
++	failedEvent := relayconvert.ChatToResponsesStreamEvent{
++		Type: "response.failed",
++		Payload: dto.ResponsesStreamResponse{
++			Type:     "response.failed",
++			Response: failedResp,
++		},
++	}
++	return stream.sendResponsesEvent(c, failedEvent)
++}
 diff --git a/relay/channel/claude/apifoo_sse_error_partial_usage_test.go b/relay/channel/claude/apifoo_sse_error_partial_usage_test.go
 new file mode 100644
-index 000000000..2087fbaee
+index 000000000..ec9ada553
 --- /dev/null
 +++ b/relay/channel/claude/apifoo_sse_error_partial_usage_test.go
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,358 @@
 +package claude
 +
 +import (
@@ -414,11 +467,44 @@ index 000000000..2087fbaee
 +	assert.Equal(t, 80000, usage.PromptTokensDetails.CachedCreationTokens)
 +	assert.True(t, info.StreamStatus.ResponseFailed())
 +}
++
++// P1-10: When FailResponsesStream returns !handled on a partial-usage stream,
++// apifooSendResponsesErrorEvents emits protocol-compliant Responses SSE
++// event: error + event: response.failed frames even after StreamStatus.ResponseFailed() is true.
++func TestApifooSSEErrorPartialUsage_ResponsesFallbackErrorFrames(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	rec := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(rec)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
++	info := &relaycommon.RelayInfo{
++		OriginModelName: "claude-sonnet-5-5",
++		RelayFormat:     types.RelayFormatOpenAIResponses,
++		IsStream:        true,
++		DisablePing:     true,
++		StreamStatus:    relaycommon.NewStreamStatus(),
++		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-5-5"},
++	}
++	// Mark StreamStatus as failed beforehand (matching what sr.Stop(upstreamErr) does),
++	// which would have caused helper.StreamErrorData to silently short-circuit.
++	upstreamErr := types.WithClaudeError(types.ClaudeError{Type: "upstream_error", Message: "Upstream access forbidden"}, http.StatusInternalServerError)
++	info.StreamStatus.MarkFailed(string(upstreamErr.GetErrorCode()), string(upstreamErr.GetErrorType()), upstreamErr.StatusCode)
++	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
++
++	stream := NewStream(c, info)
++	require.Nil(t, apifooSendResponsesErrorEvents(c, stream, upstreamErr))
++
++	body := rec.Body.String()
++	assert.Contains(t, body, "event: error\n")
++	assert.Contains(t, body, "event: response.failed\n")
++	assert.Contains(t, body, `"status":"failed"`)
++	assert.Contains(t, body, "Upstream access forbidden")
++	assert.NotContains(t, body, "data: [DONE]", "Responses SSE must not emit Chat [DONE]")
++}
 diff --git a/relay/channel/claude/relay-claude.go b/relay/channel/claude/relay-claude.go
-index 3e7367b9f..704f9c565 100644
+index 3e7367b9f..95cb9b802 100644
 --- a/relay/channel/claude/relay-claude.go
 +++ b/relay/channel/claude/relay-claude.go
-@@ -318,16 +318,26 @@ func recordClaudeServerToolUse(info *relaycommon.RelayInfo, serverToolUse *dto.C
+@@ -318,16 +318,23 @@ func recordClaudeServerToolUse(info *relaycommon.RelayInfo, serverToolUse *dto.C
  // reaches the client, retrying would splice a second message into the first.
  func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *types.NewAPIError) (*dto.Usage, *types.NewAPIError) {
  	if streamErr != nil {
@@ -434,9 +520,6 @@ index 3e7367b9f..704f9c565 100644
  			types.ErrOptionWithSkipRetry()(streamErr)
  			return nil, streamErr
  		}
-+		if hasObservedPartial {
-+			types.ErrOptionWithSkipRetry()(streamErr)
-+		}
  		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
  		helper.StreamErrorData(c, info.RelayFormat, streamErr)
 -		completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
@@ -477,7 +560,7 @@ index fddc2bc45..d9decf233 100644
  	} {
  		t.Run(tc.name, func(t *testing.T) {
 diff --git a/relay/channel/claude/relay_responses.go b/relay/channel/claude/relay_responses.go
-index 43f791c39..a7cd78e7c 100644
+index 43f791c39..6b41e7573 100644
 --- a/relay/channel/claude/relay_responses.go
 +++ b/relay/channel/claude/relay_responses.go
 @@ -85,6 +85,9 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
@@ -503,7 +586,7 @@ index 43f791c39..a7cd78e7c 100644
  		if !handled {
 +			if hasObservedPartial {
 +				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-+				helper.StreamErrorData(c, info.RelayFormat, upstreamErr)
++				_ = apifooSendResponsesErrorEvents(c, stream, upstreamErr)
 +				if !stream.hasOutput {
 +					apifooFinalizeObservedClaudeUsage(stream.ClaudeResponseInfo)
 +				}

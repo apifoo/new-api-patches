@@ -35,6 +35,7 @@ docker build -t new-api-patched .
 - 设置 `APIFOO_DRAIN_ON_CLIENT_GONE=true` 后，流式请求中客户端中途断开时，不再立即关闭上游连接，而是丢弃输出、读完上游响应，按上游返回的真实用量计费（最长 30 分钟）。
 - `APIFOO_DRAIN_HOSTS`：只对这些上游域名生效（逗号分隔，按域名后缀匹配；空 = 全部上游）。
 - 另修了官方的一个空指针（2026-12-09，不受上面开关控制）：`relay/helper/stream_result.go` 的 `Stop` / `Error` 把「带类型的空 `*types.NewAPIError`」当成没有错误。官方 Claude → Responses 流式处理在上游中途出错、已发出 `response.failed` 后用一个空指针错误停流，原来会让数据处理协程 panic。
+- 退出清理恢复原始 `c.Request` 与 `c.Writer`（防止重入时沿用残留 `drainWriter` 跳过 `WithoutCancel` 与 `APIFOO_DRAIN_HOSTS` 校验），`drainWriter` 单次刷新并缓存结果给 `FlushError()` 避免每帧双次底层 `Flush()`。
 
 It changes only `relay/helper/stream_scanner.go` (plus a test file):
 
@@ -42,24 +43,25 @@ It changes only `relay/helper/stream_scanner.go` (plus a test file):
 - With `APIFOO_DRAIN_ON_CLIENT_GONE=true`, when a client disconnects mid-stream the upstream connection is kept open, output is discarded, and the request is billed by the upstream's reported usage (up to 30 minutes).
 - `APIFOO_DRAIN_HOSTS`: comma-separated upstream host suffixes the behavior applies to (empty = all upstreams).
 - Also fixes an upstream nil-pointer panic (2026-12-09, independent of the switch above): `Stop` / `Error` in `relay/helper/stream_result.go` treat a typed-nil `*types.NewAPIError` as no error. The Claude → Responses stream handler stops with such a nil error after delivering `response.failed` when the upstream fails mid-stream, which used to panic the data handler goroutine.
+- Restores both the original `c.Request` and `c.Writer` on exit so retry re-entry never reuses a stale `drainWriter` or skips `APIFOO_DRAIN_HOSTS`, and coalesces `Flush()` / `FlushError()` to avoid double underlying flushes per SSE chunk.
 
 ### apifoo-group-price.patch
 
 分组专属价：让某个分组对「按表达式计价」的模型使用自己的价格。
 
-- 新配置 `billing_setting.group_billing_expr`：JSON `{"分组::模型": "计价表达式"}`。没有或为 `{}` 时与官方完全一样。
+- 新配置 `billing_setting.group_billing_expr`：JSON `{"分组::模型": "计价表达式"}`（热更新构建不可变原子快照，无锁 O(1) 查表）。没有或为 `{}` 时与官方完全一样。
 - 只对全站计价方式是 `tiered_expr` 的模型生效；表达式编译失败会被忽略，退回全站价格。
-- 预扣、结算、自动分组 / 跨组重试换组时都按请求实际所在分组的价格计算，分组倍率照常再乘。请求开始时就把全站价要读的请求参数 / 出图张数一并冻结，中途换到用全站价的组也收对；两边都没有分组价时，换组价格照官方冻结在请求开始时。
-- `/api/pricing` 返回 `group_billing_expr`，模型广场按选中的分组显示该组价格，按价格排序也按该组价格；「全部分组」显示真实收费最低的那个组的价格。
-- 生图请求的计价入参多一个参考图张数，表达式里用 `param("ref_images")` 读（JSON 的 `image` / `images`、上传改图表单里的 `image` / `image[]` 文件和网址，不含 `mask`；只放张数，不放图片内容），用于「参考图按张另收钱」的上游。
+- 预扣、结算、自动分组 / 跨组重试换组时都按请求实际所在分组的价格计算（`BillingSnapshot` 记录 `PricedByGroupExpr` 与实时 `PricedGroup`），分组倍率照常再乘。请求开始时就把全站价要读的请求参数 / 出图张数 / 参考图张数一并冻结，中途换到用全站价的组也收对；两边都没有分组价时，换组价格照官方冻结在请求开始时。
+- `/api/pricing` 返回 `group_billing_expr`，模型广场按选中的分组显示该组价格，按价格排序也按该组实付价（含分组倍率）；「全部分组」显示真实收费最低的那个组的价格。
+- 生图请求的计价入参多一个参考图张数，表达式里用 `param("ref_images")` 读（JSON 走零拷贝扫描 `ojson.GetBytesNoCopy`，避免大 base64 全量反序列化；上传改图表单不含 `mask`；只放张数，不放图片内容），且与 `image_count` 解耦；生图实际最大分辨率在每次尝试入口重置并用于结算。
 
 Per-group prices for models billed by expression:
 
-- New option `billing_setting.group_billing_expr`: JSON `{"group::model": "billing expression"}`. Absent or `{}` means upstream behavior.
+- New option `billing_setting.group_billing_expr`: JSON `{"group::model": "billing expression"}` (pre-indexed into an immutable atomic snapshot for lock-free O(1) lookups). Absent or `{}` means upstream behavior.
 - Applies only to models whose billing mode is `tiered_expr`; an override that fails to compile is ignored (the model price is used).
-- Reservation, settlement and auto-group / cross-group retries all use the price of the group the request is actually in; the group ratio still applies. The request inputs the model expression reads (params / image count) are frozen at the start even when a group price is used, so a mid-request switch to a group on the model price still bills correctly; with no group price on either side, a group switch keeps the price frozen as upstream does.
-- `/api/pricing` returns `group_billing_expr`, and the pricing page shows (and price-sorts by) the selected group's own price; "all groups" shows the lowest price some group actually charges.
-- Image requests expose the number of reference images to billing expressions as `param("ref_images")` (JSON `image` / `images`, multipart `image` / `image[]` files and URL values, `mask` excluded; only the count, never the image payload), for providers that bill each reference image.
+- Reservation, settlement and auto-group / cross-group retries all use the price of the group the request is actually in (`BillingSnapshot` tracks `PricedByGroupExpr` and `PricedGroup`); the group ratio still applies. Request inputs (params / image count / ref images) are frozen at the start even when a group price is used, so a mid-request switch to a group on the model price still bills correctly; with no group price on either side, a group switch keeps the price frozen as upstream does.
+- `/api/pricing` returns `group_billing_expr`, and the pricing page shows (and price-sorts by) the selected group's effective price including its group ratio; "all groups" shows the lowest price some group actually charges.
+- Image requests expose the number of reference images to billing expressions as `param("ref_images")` (parsed via zero-copy `ojson.GetBytesNoCopy` without unmarshaling multi-MB base64 payloads, decoupled from `image_count`, `mask` excluded), and reset actual output resolution at each image relay attempt.
 
 ### apifoo-async-image.patch
 
@@ -67,17 +69,19 @@ Per-group prices for models billed by expression:
 
 - `POST /v1/images/generations/async`、`POST /v1/images/edits/async`：走与同步接口完全相同的中间件链（鉴权、限流、任务插件路由、渠道分配），马上返回 `202` 和任务号；后台用请求体的副本执行同步接口原本的处理函数（`RelayTaskPluginEndpoint` → `Relay`），预扣、重试、结算都与同步一致，补丁本身不写任何计费逻辑。`stream` 为真的请求被拒绝（与同步接口的判断方式相同）。
 - `GET /v1/images/tasks/<task_id>`：只读令牌校验，只对提交时的那把令牌可见，不限流、不计费。任务记录存在 Redis（24 小时，最终结果写入失败会重试）；运行中的任务每分钟写一次心跳，超过 5 分钟没有心跳（进程已不在）才报失败；提交后超过 60 分钟仍未完成的任务不再写心跳、报超时失败。上游返回 2xx 但只有错误（中转会退款）时任务记为失败。
-- `GET /v1/images/files/<task_id>-<n>.<ext>`：生成的图片存到本地目录，用随机任务号作文件名，24 小时后删除。上游返回图片链接时先下载（使用 New API 自带的防 SSRF 客户端）。
-- 进程收到停止信号时最多等 6 秒；已计费但还在保存图片的任务记为完成（返回上游原始结果），仍在生成的记为失败并写日志。
-- 环境变量：`APIFOO_ASYNC_IMAGE=true` 开启（默认关闭，与官方完全一样）；`APIFOO_ASYNC_IMAGE_DIR`、`APIFOO_ASYNC_IMAGE_PUBLIC_BASE`、`APIFOO_ASYNC_IMAGE_MAX_INFLIGHT`（默认 200）、`APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_PER_USER`（默认 20）、`APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_MB`（默认 1024）。需要 Redis。
+- `GET /v1/images/files/<task_id>-<n>.<ext>` 与 `GET /v1beta/media/<op_id>-<n>.<ext>`：生成的图片存到本地目录（单张 base64 解码上限 64MB，兼容数组与单对象 `{"data":{...}}`，Gemini 单 part 损坏记日志跳过不吞已扣费图；超过 512KB 的兜底响应落盘为 `*-response.json` 避免灌爆 Redis），24 小时后由启动时即拉起的清理协程自动删除；上游返回图片链接时先下载（使用 New API 自带的防 SSRF 客户端，与任务主 ctx 解耦保留 2 分钟下载超时）。后台任务退出时独立清理自身注册的 `FileSource`。
+- Gemini 原生异步接口 `POST /v1beta/models/{model}:asyncGenerateContent` 路由中间件仅做路径校验与重写，请求体模态检查置于鉴权与过载保护之后。
+- 进程收到停止信号时默认最多等 50 秒（配合容器 65 秒宽限期）；超时仍未扣费的任务立即取消其上下文并等待预扣退费完成后再标失败，已计费任务按落盘安全结果记为完成。
+- 环境变量：`APIFOO_ASYNC_IMAGE=true` 开启（默认关闭，与官方完全一样）；`APIFOO_ASYNC_IMAGE_DIR`、`APIFOO_ASYNC_IMAGE_PUBLIC_BASE`、`APIFOO_ERR_REDACT_KEYWORDS`（可选，逗号分隔报错关键词脱敏）、`APIFOO_ASYNC_IMAGE_MAX_INFLIGHT`（默认 200）、`APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_PER_USER`（默认 20）、`APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_MB`（默认 1024）。需要 Redis。
 
 Async image generation for `/v1/images/generations` and `/v1/images/edits`, with the same request format as the synchronous endpoints:
 
 - `POST /v1/images/generations/async` and `POST /v1/images/edits/async` run behind exactly the same middleware chain as the synchronous endpoints (auth, rate limit, task plugin routing, channel distribution) and answer `202` with a task id at once; a copy of the request is then run through the synchronous endpoint's own handler (`RelayTaskPluginEndpoint` → `Relay`) in the background, so reservation, retries and settlement are unchanged — the patch adds no billing code. Requests with `stream` set are rejected (parsed the same way as the synchronous endpoint).
 - `GET /v1/images/tasks/<task_id>`: read-only token check, visible only to the token that submitted the task, not rate limited, not billed. Task records live in Redis for 24 hours (the final save is retried); a running task writes a heartbeat every minute and is reported as failed only after five minutes without one (its process is gone); a task still running 60 minutes after submission stops its heartbeat and is reported as timed out. A 2xx carrying only an error (refunded by the relay) fails the task.
-- `GET /v1/images/files/<task_id>-<n>.<ext>`: generated images are stored in a local directory under the random task id and removed after 24 hours. Images returned as URLs are downloaded first, using New API's SSRF-protected client.
-- On a stop signal the process waits up to 6 seconds; a task that was already billed but is still storing its images is recorded as completed with the upstream's own result, and one still generating is recorded as failed and logged.
-- Environment: `APIFOO_ASYNC_IMAGE=true` enables it (off by default, identical to upstream); `APIFOO_ASYNC_IMAGE_DIR`, `APIFOO_ASYNC_IMAGE_PUBLIC_BASE`, `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT` (default 200), `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_PER_USER` (default 20), `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_MB` (default 1024). Requires Redis.
+- `GET /v1/images/files/<task_id>-<n>.<ext>` and `GET /v1beta/media/<op_id>-<n>.<ext>`: generated images are stored locally under the random task/operation id (with a 64MB base64 decode cap, both array and single-object `data` support, per-part fault tolerance for Gemini `thought` parts, and disk spill to `*-response.json` whenever any fallback/panic/shutdown response exceeds 512KB so Redis is never bloated) and removed after 24 hours by a cleaner started on boot. Images returned as URLs are downloaded via New API's SSRF-protected client using `context.WithoutCancel(execCtx)` with a 2-minute download timeout. Background tasks clean up their own `FileSource` registrations on exit.
+- Gemini native async `POST /v1beta/models/{model}:asyncGenerateContent` validates/rewrites only the path before auth, moving body-based modality inspection behind auth and overload protection.
+- On a stop signal the process waits up to 50 seconds (paired with a 65s container stop grace period), cancels any still-unbilled tasks and waits for pre-consume refund completion before marking them failed, while preserving already-billed tasks.
+- Environment: `APIFOO_ASYNC_IMAGE=true` enables it (off by default, identical to upstream); `APIFOO_ASYNC_IMAGE_DIR`, `APIFOO_ASYNC_IMAGE_PUBLIC_BASE`, `APIFOO_ERR_REDACT_KEYWORDS` (optional comma-separated error message redaction keywords), `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT` (default 200), `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_PER_USER` (default 20), `APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_MB` (default 1024). Requires Redis.
 
 ### apifoo-alpha-search.patch
 
@@ -99,15 +103,15 @@ Codex web search: lets OpenAI-type channels whose host is listed also relay `POS
 
 思考 token 照样按输出计费：有的上游（如 xAI / Grok）的 `completion_tokens` 只算正文，思考 token 单独写在 `completion_tokens_details.reasoning_tokens`，`total_tokens` = 输入 + 正文 + 思考；OpenAI 类型渠道原来只按 `completion_tokens` 计费，思考部分没算钱。
 
-- 只在 `reasoning_tokens` > 0 且 `total_tokens` 正好等于 输入 + `completion_tokens` + 思考 时，把思考 token 加进输出 token 计费。标准 OpenAI 写法（`completion_tokens` 已含思考）对不上这个等式，不受影响。
-- 只改计费用的用量，返回给客户的响应原样不动；流式、非流式都适用。
-- 改动：新文件 `relay/channel/openai/apifoo_reasoning_usage.go`（另加测试），`relay/channel/openai/usage.go` 多调用一行。
+- 只在 `reasoning_tokens` > 0 且 `total_tokens` 正好等于 输入 + `completion_tokens` + 思考 时，把思考 token 加进输出 token 计费；纯思考截断单（`total_tokens <= 0` 且 `completion_tokens == 0`、`reasoning_tokens > 0`）按 `reasoning_tokens` 计输出防零扣费。标准 OpenAI 写法（`completion_tokens` 已含思考）对不上这个等式，不受影响。
+- 非流式 `prompt_tokens == 0` 构造 `fallbackUsage` 前先折入并保留 `CompletionTokenDetails`；同步覆盖 `/v1/chat/completions`（流式/非流式）与 `/v1/responses`（`service.ApplyResponsesUsage` 非流式/流式/WebSocket）。
+- 改动：新文件 `relay/channel/openai/apifoo_reasoning_usage.go`（另加测试），`relay/channel/openai/usage.go`、`relay/channel/openai/relay-openai.go` 与 `service/responses_usage.go`。
 
 Bills reasoning tokens as output: some upstreams (e.g. xAI / Grok) report only the visible text in `completion_tokens`, list reasoning tokens separately in `completion_tokens_details.reasoning_tokens`, and set `total_tokens` = prompt + completion + reasoning. OpenAI-type channels billed only `completion_tokens`, leaving reasoning unbilled.
 
-- Only when `reasoning_tokens` > 0 and `total_tokens` equals exactly prompt + `completion_tokens` + reasoning are the reasoning tokens added to the billed completion tokens. Standard OpenAI usage (reasoning already inside `completion_tokens`) never matches, so it is unaffected.
-- Only the usage used for billing changes; the response returned to the client is untouched. Applies to streaming and non-streaming requests.
-- Changes: new file `relay/channel/openai/apifoo_reasoning_usage.go` (plus a test); one extra call in `relay/channel/openai/usage.go`.
+- Only when `reasoning_tokens` > 0 and `total_tokens` equals exactly prompt + `completion_tokens` + reasoning are the reasoning tokens added to the billed completion tokens; pure-reasoning truncated responses (`total_tokens <= 0` and `completion_tokens == 0` with `reasoning_tokens > 0`) bill `reasoning_tokens` to prevent zero-billing. Standard OpenAI usage (reasoning already inside `completion_tokens`) never matches, so it is unaffected.
+- Preserves `CompletionTokenDetails` and folds reasoning before `fallbackUsage` on non-stream `prompt_tokens == 0`, and applies the same fold to `/v1/responses` (`service.ApplyResponsesUsage` for non-stream, SSE, and WebSocket).
+- Changes: new file `relay/channel/openai/apifoo_reasoning_usage.go` (plus tests), plus calls in `relay/channel/openai/usage.go`, `relay/channel/openai/relay-openai.go`, and `service/responses_usage.go`.
 
 ### apifoo-sse-error-partial-usage.patch
 

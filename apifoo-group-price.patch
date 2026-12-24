@@ -1,54 +1,39 @@
-From 67000f3014365379a808324464b18dbcfc01fe45 Mon Sep 17 00:00:00 2001
+From d5f8fb3dd72d86e92952caf137bbb9240a7152ad Mon Sep 17 00:00:00 2001
 From: apifoo <ops@api.foo>
-Date: Wed, 16 Dec 2026 19:15:00 +0800
-Subject: [PATCH] apifoo: per-group billing expressions (group::model
- overrides)
+Date: Thu, 24 Dec 2026 00:47:12 +0800
+Subject: [PATCH] apifoo-group-price: atomic snapshot, ojson refs,
+ PricedByGroupExpr, reset actual size, ratio-aware sort
 
-Lets a group price a tiered_expr model by its own expression, like a
-per-group channel price: billing_setting.group_billing_expr maps
-"group::model" to an expression. Requests in that group are reserved and
-settled with it; an auto-group / cross-group switch re-prices by the new
-group. Other groups and ratio-mode models are unchanged.
-
-12-09: model square price sorts use the per-group price the card shows;
-"all groups" skips a group whose price cannot be read instead of scoring
-it as free.
-
-12-16 (G5 actual image size): OpenAI image handlers zero-copy scan
-billable data[] entries (and completed SSE events on clean stream end)
-for the largest valid WxH size, and TryTieredSettle applies it on a
-settlement-only copy of the billing input so size="auto" and mixed-
-resolution batches settle by actual output tier without mutating the
-frozen request or allowing client-abort downgrades.
 ---
  controller/apifoo_group_pricing_test.go       |  25 +++
  controller/pricing.go                         |  13 ++
  model/pricing.go                              |   2 +
- pkg/billingexpr/types.go                      |   1 +
- .../channel/openai/apifoo_image_size_test.go  |  73 ++++++++
- relay/channel/openai/relay_image.go           |  66 ++++++-
+ pkg/billingexpr/types.go                      |   2 +
+ .../channel/openai/apifoo_image_size_test.go  |  73 +++++++
+ relay/channel/openai/relay_image.go           |  66 +++++-
  relay/common/relay_info.go                    |  39 +++-
- relay/helper/apifoo_group_price.go            |  22 +++
- relay/helper/apifoo_group_price_test.go       |  86 +++++++++
- relay/helper/apifoo_image_refs.go             |  93 ++++++++++
- relay/helper/apifoo_image_refs_test.go        | 168 ++++++++++++++++++
+ relay/helper/apifoo_group_price.go            |  29 +++
+ relay/helper/apifoo_group_price_test.go       | 127 +++++++++++
+ relay/helper/apifoo_image_refs.go             | 119 ++++++++++
+ relay/helper/apifoo_image_refs_test.go        | 172 +++++++++++++++
  relay/helper/billing_expr_request.go          |   2 +
- relay/helper/price.go                         |   9 +-
- service/apifoo_group_settle_test.go           | 141 +++++++++++++++
- service/apifoo_image_size_settle_test.go      | 137 ++++++++++++++
- service/tiered_settle.go                      |  84 ++++++++-
- .../apifoo_group_billing_expr_test.go         |  67 +++++++
- setting/billing_setting/tiered_billing.go     |  96 ++++++++++
- .../__tests__/apifoo-group-pricing.test.ts    | 135 ++++++++++++++
+ relay/helper/price.go                         |  19 +-
+ relay/image_handler.go                        |   1 +
+ service/apifoo_group_settle_test.go           | 203 ++++++++++++++++++
+ service/apifoo_image_size_settle_test.go      | 143 ++++++++++++
+ service/tiered_settle.go                      | 103 ++++++++-
+ .../apifoo_group_billing_expr_test.go         | 121 +++++++++++
+ setting/billing_setting/tiered_billing.go     | 176 ++++++++++++++-
+ .../__tests__/apifoo-group-pricing.test.ts    | 165 ++++++++++++++
  .../pricing/components/cached-price-cell.tsx  |  12 +-
  .../pricing/components/model-card.tsx         |  18 +-
- .../pricing/components/model-details.tsx      |  69 +++++--
- .../pricing/components/model-price-cell.tsx   |  23 ++-
- web/src/features/pricing/lib/dynamic-price.ts |  43 ++++-
- web/src/features/pricing/lib/filters.ts       |  18 +-
+ .../pricing/components/model-details.tsx      |  69 ++++--
+ .../pricing/components/model-price-cell.tsx   |  23 +-
+ web/src/features/pricing/lib/dynamic-price.ts |  43 +++-
+ web/src/features/pricing/lib/filters.ts       |  43 ++--
  .../features/pricing/lib/plugin-pricing.ts    |  12 ++
  web/src/features/pricing/types.ts             |   2 +
- 27 files changed, 1406 insertions(+), 50 deletions(-)
+ 28 files changed, 1762 insertions(+), 60 deletions(-)
  create mode 100644 controller/apifoo_group_pricing_test.go
  create mode 100644 relay/channel/openai/apifoo_image_size_test.go
  create mode 100644 relay/helper/apifoo_group_price.go
@@ -136,14 +121,15 @@ index fa2894c2a..565eb1013 100644
  		} else if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved && target.Declared != "" {
  			if tailMode := billing_setting.GetBillingMode(target.Declared); tailMode == "tiered_expr" {
 diff --git a/pkg/billingexpr/types.go b/pkg/billingexpr/types.go
-index ab0d6e429..e0275eeca 100644
+index ab0d6e429..d977b8f1d 100644
 --- a/pkg/billingexpr/types.go
 +++ b/pkg/billingexpr/types.go
-@@ -79,6 +79,7 @@ type BillingSnapshot struct {
+@@ -79,6 +79,8 @@ type BillingSnapshot struct {
  	EstimatedFixedPrice       *float64       `json:"estimated_fixed_price,omitempty"`
  	QuotaPerUnit              float64        `json:"quota_per_unit"`
  	ExprVersion               int            `json:"expr_version"`
 +	PricedGroup               string         `json:"priced_group,omitempty"` // apifoo patch: group whose expression was frozen
++	PricedByGroupExpr         bool           `json:"priced_by_group_expr,omitempty"`
  	TaskUsageBilling          bool           `json:"task_usage_billing,omitempty"`
  	UsageFacts                map[string]any `json:"usage_facts,omitempty"`
  }
@@ -344,7 +330,7 @@ index bbf02e9ac..abd775686 100644
  	helper.SetEventStreamHeaders(c)
  	c.Status(http.StatusOK)
 diff --git a/relay/common/relay_info.go b/relay/common/relay_info.go
-index c750e7872..85effa487 100644
+index 8559d06db..1b6d6d69b 100644
 --- a/relay/common/relay_info.go
 +++ b/relay/common/relay_info.go
 @@ -187,9 +187,10 @@ type RelayInfo struct {
@@ -402,13 +388,15 @@ index c750e7872..85effa487 100644
  		return info.ImageRequestCount
 diff --git a/relay/helper/apifoo_group_price.go b/relay/helper/apifoo_group_price.go
 new file mode 100644
-index 000000000..221931f9a
+index 000000000..90a40f263
 --- /dev/null
 +++ b/relay/helper/apifoo_group_price.go
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,29 @@
 +package helper
 +
 +import (
++	"strings"
++
 +	"github.com/QuantumNous/new-api/pkg/billingexpr"
 +	"github.com/QuantumNous/new-api/setting/billing_setting"
 +)
@@ -416,24 +404,29 @@ index 000000000..221931f9a
 +// apifooBillingInputVars (apifoo patch) decides which request inputs to freeze
 +// at the start of a request. A group's own expression is a plain token price,
 +// but an auto-group / cross-group retry can move the request to a group priced
-+// by the model expression; whatever that expression reads (param / image_count)
-+// must already be in the frozen input, or the new group bills with defaults
-+// (empty params, one image). Without a group expression this equals upstream.
-+func apifooBillingInputVars(exprStr, model string, used map[string]bool) (needParam, needImageCount bool) {
-+	needParam, needImageCount = used["param"], used["image_count"]
++// by the model expression; whatever that expression reads (param / image_count
++// / ref_images) must already be in the frozen input, or the new group bills
++// with defaults (empty params, one image, zero reference images).
++//
++// Image requests (or expressions referencing ref_images) decouple reference
++// image injection from image_count so fixed-price expressions that only read
++// param("ref_images") still receive the scalar image billing payload.
++func apifooBillingInputVars(exprStr, model string, used map[string]bool, isImageRequest bool) (needParam, needImageInput bool) {
++	needParam = used["param"]
++	needImageInput = used["image_count"] || strings.Contains(exprStr, "ref_images") || isImageRequest
 +	if global, ok := billing_setting.GetBillingExpr(model); ok && global != exprStr {
 +		globalVars := billingexpr.UsedVarsByHash(global, billingexpr.ExprHashString(global))
 +		needParam = needParam || globalVars["param"]
-+		needImageCount = needImageCount || globalVars["image_count"]
++		needImageInput = needImageInput || globalVars["image_count"] || strings.Contains(global, "ref_images")
 +	}
-+	return needParam, needImageCount
++	return needParam, needImageInput
 +}
 diff --git a/relay/helper/apifoo_group_price_test.go b/relay/helper/apifoo_group_price_test.go
 new file mode 100644
-index 000000000..a94fa0fc1
+index 000000000..0d6c7e636
 --- /dev/null
 +++ b/relay/helper/apifoo_group_price_test.go
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,127 @@
 +package helper
 +
 +import (
@@ -444,6 +437,7 @@ index 000000000..a94fa0fc1
 +
 +	"github.com/QuantumNous/new-api/pkg/billingexpr"
 +	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 +	"github.com/QuantumNous/new-api/relaykit/types"
 +	"github.com/QuantumNous/new-api/setting/billing_setting"
 +	"github.com/QuantumNous/new-api/setting/config"
@@ -487,10 +481,12 @@ index 000000000..a94fa0fc1
 +	require.Equal(t, "own", snap.EstimatedTier)
 +	require.Equal(t, `tier("own", p * 4 + c * 20)`, snap.ExprString)
 +	require.Equal(t, "default", snap.PricedGroup)
++	require.True(t, snap.PricedByGroupExpr)
 +
 +	quota, snap = run("vip")
 +	require.Equal(t, 1000, quota) // model price p * 2
 +	require.Equal(t, "base", snap.EstimatedTier)
++	require.False(t, snap.PricedByGroupExpr)
 +}
 +
 +// apifoo patch (12-02 审查修复)：在专属价组开始的请求，也要把全站价要读的请求参数冻结下来，
@@ -520,18 +516,57 @@ index 000000000..a94fa0fc1
 +	require.NotNil(t, info.BillingRequestInput)
 +	require.Contains(t, string(info.BillingRequestInput.Body), `"priority"`)
 +}
++
++// apifoo patch (G5): expressions that read param("ref_images") without referencing
++// image_count must still receive ref_images while keeping raw base64 out of BillingRequestInput.
++func TestApifooImageRefCountDecoupledFromImageCount(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	saved := map[string]string{}
++	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
++		saved[key] = value
++		return nil
++	}))
++	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
++		"billing_setting.billing_mode": `{"ref-only-img":"tiered_expr"}`,
++		"billing_setting.billing_expr": `{"ref-only-img":"param(\"ref_images\") >= 2 ? tier(\"refs\", fixed(0.20)) : tier(\"base\", fixed(0.10))"}`,
++	}))
++
++	hugeB64 := "data:image/png;base64," + strings.Repeat("A", 1<<16)
++	rawBody := `{"model":"ref-only-img","prompt":"p","image":["` + hugeB64 + `","https://a.example/2.png"]}`
++	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
++	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(rawBody))
++	ctx.Request.Header.Set("Content-Type", "application/json")
++	req, err := GetAndValidOpenAIImageRequest(ctx, relayconstant.RelayModeImagesGenerations)
++	require.NoError(t, err)
++
++	info := &relaycommon.RelayInfo{
++		OriginModelName: "ref-only-img",
++		UserGroup:       "default",
++		UsingGroup:      "default",
++		Request:         req,
++	}
++	price, err := ModelPriceHelper(ctx, info, 0, &types.TokenCountMeta{})
++	require.NoError(t, err)
++	// 0.10 + 2 * 0.05 = 0.20 USD -> 100000 quota
++	require.Equal(t, 100000, price.QuotaToPreConsume)
++	require.NotNil(t, info.BillingRequestInput)
++	require.Contains(t, string(info.BillingRequestInput.Body), `"ref_images":2`)
++	require.NotContains(t, string(info.BillingRequestInput.Body), "base64")
++}
 diff --git a/relay/helper/apifoo_image_refs.go b/relay/helper/apifoo_image_refs.go
 new file mode 100644
-index 000000000..a876c47e9
+index 000000000..a5f04cf40
 --- /dev/null
 +++ b/relay/helper/apifoo_image_refs.go
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,119 @@
 +package helper
 +
 +import (
++	"bytes"
 +	"strings"
 +
-+	"github.com/QuantumNous/new-api/common"
++	"github.com/MoeForge/moego/ojson"
 +	"github.com/QuantumNous/new-api/relaykit/dto"
 +	"github.com/gin-gonic/gin"
 +)
@@ -573,45 +608,70 @@ index 000000000..a876c47e9
 +	if request == nil {
 +		return 0
 +	}
-+	return apifooCountImageField(request.Image) + apifooCountImageField(request.Images)
++	n := apifooCountImageField(request.Image) + apifooCountImageField(request.Images)
++	if rawBody, err := readIncomingBillingExprBody(c); err == nil && len(rawBody) > 0 {
++		trimmed := bytes.TrimSpace(rawBody)
++		if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
++			for _, extraKey := range []string{"image_url", "image_urls", "reference_images", "input_image", "input_images"} {
++				if res := ojson.GetBytesNoCopy(trimmed, extraKey); res.Exists() {
++					n += apifooCountImageResult(res, true)
++				}
++			}
++		}
++	}
++	return n
 +}
 +
 +func apifooIsReferenceImageField(key string) bool {
-+	key = strings.TrimSpace(key)
-+	return key == "image" || strings.HasPrefix(key, "image[")
++	key = strings.ToLower(strings.TrimSpace(key))
++	switch key {
++	case "image", "images", "image_url", "image_urls", "reference_images", "input_image", "input_images":
++		return true
++	}
++	for _, prefix := range []string{"image[", "images[", "image_urls[", "reference_images[", "input_images["} {
++		if strings.HasPrefix(key, prefix) {
++			return true
++		}
++	}
++	return false
 +}
 +
 +func apifooCountImageField(raw []byte) int {
-+	if len(raw) == 0 {
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) == 0 {
 +		return 0
 +	}
-+	var value any
-+	if err := common.Unmarshal(raw, &value); err != nil {
-+		return 0
-+	}
-+	return apifooCountImageValue(value, true)
++	res := ojson.GetBytesNoCopy(trimmed, "@this")
++	return apifooCountImageResult(res, true)
 +}
 +
-+func apifooCountImageValue(value any, top bool) int {
-+	switch v := value.(type) {
-+	case nil:
++func apifooCountImageResult(res ojson.Result, top bool) int {
++	if !res.Exists() || res.Type == ojson.Null {
 +		return 0
-+	case string:
-+		if strings.TrimSpace(v) == "" {
++	}
++	switch {
++	case res.Type == ojson.String:
++		if strings.TrimSpace(res.Str) == "" {
 +			return 0
 +		}
 +		return 1
-+	case []any:
++	case res.IsArray():
 +		if !top {
 +			return 1 // nested arrays are not a known shape; count as one entry
 +		}
 +		n := 0
-+		for _, item := range v {
-+			n += apifooCountImageValue(item, false)
-+		}
++		res.ForEach(func(_, item ojson.Result) bool {
++			n += apifooCountImageResult(item, false)
++			return true
++		})
 +		return n
-+	case map[string]any:
-+		if len(v) == 0 {
++	case res.IsObject():
++		hasMember := false
++		res.ForEach(func(_, _ ojson.Result) bool {
++			hasMember = true
++			return false
++		})
++		if !hasMember {
 +			return 0
 +		}
 +		return 1
@@ -621,10 +681,10 @@ index 000000000..a876c47e9
 +}
 diff --git a/relay/helper/apifoo_image_refs_test.go b/relay/helper/apifoo_image_refs_test.go
 new file mode 100644
-index 000000000..dc1646f2b
+index 000000000..34b6f0874
 --- /dev/null
 +++ b/relay/helper/apifoo_image_refs_test.go
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,172 @@
 +package helper
 +
 +import (
@@ -668,6 +728,9 @@ index 000000000..dc1646f2b
 +		{`{"model":"seedream-5-5","prompt":"p","image":[]}`, 0},
 +		{`{"model":"gpt-image-2","prompt":"p","images":[{"image_url":"https://a.example/1.png"},{"file_id":"f"}]}`, 2},
 +		{`{"model":"seedream-5-5","prompt":"p","image":"https://a.example/1.png","images":[{"image_url":"x"}]}`, 2},
++		{`{"model":"seedream-5-5","prompt":"p","image_url":"https://a.example/1.png"}`, 1},
++		{`{"model":"seedream-5-5","prompt":"p","reference_images":["https://a.example/1.png","https://a.example/2.png"]}`, 2},
++		{`{"model":"seedream-5-5","prompt":"p","input_image":"https://a.example/1.png"}`, 1},
 +	} {
 +		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 +		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewBufferString(tc.body))
@@ -717,6 +780,7 @@ index 000000000..dc1646f2b
 +		"mask is not a ref":   {[]string{"image", "mask"}, nil, 1},
 +		"url value":           {nil, map[string][]string{"image": {"https://a.example/1.png"}}, 1},
 +		"file plus url":       {[]string{"image"}, map[string][]string{"image[]": {"https://a.example/2.png", " "}}, 2},
++		"extra field names":   {[]string{"images[]", "reference_images[]"}, map[string][]string{"input_image": {"https://a.example/3.png"}}, 3},
 +		"no image":            {nil, nil, 0},
 +	} {
 +		t.Run(name, func(t *testing.T) {
@@ -807,48 +871,70 @@ index 8b939becf..f71be6166 100644
  	if err != nil {
  		return input, err
 diff --git a/relay/helper/price.go b/relay/helper/price.go
-index 2580a9c43..c80846f3d 100644
+index 2580a9c43..52da5eedd 100644
 --- a/relay/helper/price.go
 +++ b/relay/helper/price.go
-@@ -342,7 +342,8 @@ func resolveBillingModelName(origin string) string {
+@@ -342,7 +342,12 @@ func resolveBillingModelName(origin string) string {
  }
  
  func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billingModelName string, promptTokens int, groupRatioInfo hosttypes.GroupRatioInfo) (hosttypes.PriceData, error) {
 -	exprStr, ok := billing_setting.GetBillingExpr(billingModelName)
 +	// apifoo patch: a group may have its own expression for this model.
-+	exprStr, ok := billing_setting.ResolveGroupBillingExpr(info.UsingGroup, billingModelName)
++	exprStr, pricedByGroupExpr := billing_setting.GetGroupBillingExpr(info.UsingGroup, billingModelName)
++	ok := pricedByGroupExpr
++	if !ok {
++		exprStr, ok = billing_setting.GetBillingExpr(billingModelName)
++	}
  	if !ok {
  		return hosttypes.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", billingModelName)
  	}
-@@ -382,11 +383,12 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
+@@ -382,11 +387,17 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
  		return hosttypes.PriceData{}, err
  	}
  
 -	requestInput, err := ResolveIncomingBillingExprRequestInput(c, info, usedVars["param"])
-+	needParam, needImageCount := apifooBillingInputVars(exprStr, billingModelName, usedVars) // apifoo patch
-+	requestInput, err := ResolveIncomingBillingExprRequestInput(c, info, needParam)
++	_, isImageRequest := info.Request.(*dto.ImageRequest)
++	needParam, needImageInput := apifooBillingInputVars(exprStr, billingModelName, usedVars, isImageRequest) // apifoo patch
++	// For image requests, ResolveImageBillingRequestInput builds a compact scalar
++	// JSON body (including ref_images), so avoid loading multi-MB base64 payloads
++	// into BillingRequestInput.
++	readRawBody := needParam && !(needImageInput && isImageRequest)
++	requestInput, err := ResolveIncomingBillingExprRequestInput(c, info, readRawBody)
  	if err != nil {
  		return hosttypes.PriceData{}, err
  	}
 -	if usedVars["image_count"] {
-+	if needImageCount {
++	if needImageInput {
  		requestInput, err = ResolveImageBillingRequestInput(c, info, requestInput)
  		if err != nil {
  			return hosttypes.PriceData{}, err
-@@ -440,6 +442,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
+@@ -440,6 +451,8 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
  		QuotaPerUnit:              common.QuotaPerUnit,
  		ExprVersion:               billingexpr.ExprVersion(exprStr),
  	}
 +	snapshot.PricedGroup = info.UsingGroup // apifoo patch: re-price only on a real group switch
++	snapshot.PricedByGroupExpr = pricedByGroupExpr
  	info.TieredBillingSnapshot = snapshot
  	info.BillingRequestInput = &requestInput
  
+diff --git a/relay/image_handler.go b/relay/image_handler.go
+index 30023bffb..b107e7756 100644
+--- a/relay/image_handler.go
++++ b/relay/image_handler.go
+@@ -33,6 +33,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
+ 	info.InitChannelMeta(c)
+ 	info.BillingImageCount = nil
+ 	info.ImageRequestCount = 0
++	info.BillingImageActualSize = ""
+ 
+ 	imageReq, ok := info.Request.(*dto.ImageRequest)
+ 	if !ok {
 diff --git a/service/apifoo_group_settle_test.go b/service/apifoo_group_settle_test.go
 new file mode 100644
-index 000000000..26e7d59c1
+index 000000000..bfddfc655
 --- /dev/null
 +++ b/service/apifoo_group_settle_test.go
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,203 @@
 +package service
 +
 +import (
@@ -989,13 +1075,75 @@ index 000000000..26e7d59c1
 +	snap, err := refreshTieredBillingGroup(info)
 +	require.NoError(t, err)
 +	require.Equal(t, `tier("old", p * 2)`, snap.ExprString)
++	require.Equal(t, "g-b", snap.PricedGroup, "PricedGroup must track the active group even when price stays frozen")
++	require.False(t, snap.PricedByGroupExpr)
++}
++
++// apifoo patch (P1-11): PricedByGroupExpr preserves frozen source across mid-flight
++// option edits, and PricedGroup always advances on every group switch.
++func TestApifooGroupSwitchTracksPricedByGroupExpr(t *testing.T) {
++	saved := map[string]string{}
++	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
++		saved[key] = value
++		return nil
++	}))
++	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
++
++	// Case 1: Request started on g-own override (PricedByGroupExpr=true), then g-own override is
++	// removed mid-flight before retrying on g-plain -> must still switch back to site-wide price.
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
++		"billing_setting.billing_mode":         `{"sw-flag":"tiered_expr"}`,
++		"billing_setting.billing_expr":         `{"sw-flag":"tier(\"base\", p * 2 + c * 10)"}`,
++		billing_setting.GroupBillingExprOption: `{}`,
++	}))
++	info := makeRelayInfo(`tier("own", p * 4 + c * 20)`, 1, 1000, 0)
++	info.TieredBillingSnapshot.ModelName = "sw-flag"
++	info.TieredBillingSnapshot.PreConsumeMultiplier = 1
++	info.TieredBillingSnapshot.PricedGroup = "g-own"
++	info.TieredBillingSnapshot.PricedByGroupExpr = true
++	info.UsingGroup = "g-plain"
++	info.PriceData.GroupRatioInfo.GroupRatio = 1
++	snap, err := refreshTieredBillingGroup(info)
++	require.NoError(t, err)
++	require.Equal(t, `tier("base", p * 2 + c * 10)`, snap.ExprString)
++	require.Equal(t, "g-plain", snap.PricedGroup)
++	require.False(t, snap.PricedByGroupExpr)
++
++	// Case 2: Request started on site-wide price in g-a (PricedByGroupExpr=false), then g-a gains
++	// an override mid-flight, then request retries on g-b (no override) -> stays frozen at old site-wide
++	// price while advancing PricedGroup to g-b; subsequent retry back to g-a must pick up g-a's override.
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
++		"billing_setting.billing_mode":         `{"sw-flag":"tiered_expr"}`,
++		"billing_setting.billing_expr":         `{"sw-flag":"tier(\"new-base\", p * 9)"}`,
++		billing_setting.GroupBillingExprOption: `{"g-a::sw-flag":"tier(\"a-own\", p * 5)"}`,
++	}))
++	info2 := makeRelayInfo(`tier("old-base", p * 2)`, 1, 1000, 0)
++	info2.TieredBillingSnapshot.ModelName = "sw-flag"
++	info2.TieredBillingSnapshot.PreConsumeMultiplier = 1
++	info2.TieredBillingSnapshot.PricedGroup = "g-a"
++	info2.TieredBillingSnapshot.PricedByGroupExpr = false
++	info2.UsingGroup = "g-b"
++	info2.PriceData.GroupRatioInfo.GroupRatio = 1
++	snap2, err := refreshTieredBillingGroup(info2)
++	require.NoError(t, err)
++	require.Equal(t, `tier("old-base", p * 2)`, snap2.ExprString)
++	require.Equal(t, "g-b", snap2.PricedGroup)
++	require.False(t, snap2.PricedByGroupExpr)
++
++	// Now moving from g-b to g-a sees PricedGroup == "g-b" != "g-a" and applies g-a's override.
++	info2.UsingGroup = "g-a"
++	snap2, err = refreshTieredBillingGroup(info2)
++	require.NoError(t, err)
++	require.Equal(t, `tier("a-own", p * 5)`, snap2.ExprString)
++	require.Equal(t, "g-a", snap2.PricedGroup)
++	require.True(t, snap2.PricedByGroupExpr)
 +}
 diff --git a/service/apifoo_image_size_settle_test.go b/service/apifoo_image_size_settle_test.go
 new file mode 100644
-index 000000000..76b35a341
+index 000000000..d1ec118c2
 --- /dev/null
 +++ b/service/apifoo_image_size_settle_test.go
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,143 @@
 +package service
 +
 +import (
@@ -1067,6 +1215,12 @@ index 000000000..76b35a341
 +	require.Equal(t, 2093000, quota)
 +	require.Equal(t, "2K", res.MatchedTier)
 +
++	// 3b. actualSize override must clear request-side resolution/image_size so resolution="1K" cannot short-circuit 4K output
++	patchedBody := apifooWithImageActualSize([]byte(`{"model":"doubao-seedream-5-5","size":"1K","resolution":"1K","image_size":"1K"}`), "4096x4096")
++	require.Contains(t, string(patchedBody), `"size":"4096x4096"`)
++	require.NotContains(t, string(patchedBody), `"resolution"`)
++	require.NotContains(t, string(patchedBody), `"image_size"`)
++
 +	// 4. Optional full expression verification against prices.py output (set APIFOO_DOUBAO55_EXPR)
 +	if path := strings.TrimSpace(os.Getenv("APIFOO_DOUBAO55_EXPR")); path != "" {
 +		raw, err := os.ReadFile(path)
@@ -1134,7 +1288,7 @@ index 000000000..76b35a341
 +	}
 +}
 diff --git a/service/tiered_settle.go b/service/tiered_settle.go
-index b3d486fa8..69af6d132 100644
+index b3d486fa8..5c650b339 100644
 --- a/service/tiered_settle.go
 +++ b/service/tiered_settle.go
 @@ -9,6 +9,7 @@ import (
@@ -1159,7 +1313,7 @@ index b3d486fa8..69af6d132 100644
  		return snap, nil
  	}
  
-@@ -199,6 +204,59 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
+@@ -199,6 +204,75 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
  	return snap, nil
  }
  
@@ -1172,15 +1326,30 @@ index b3d486fa8..69af6d132 100644
 +	if snap.PricedGroup == "" || snap.PricedGroup == relayInfo.UsingGroup {
 +		return false, nil
 +	}
-+	// Neither group has its own price: keep the price frozen at the request
-+	// start exactly as upstream does, even if the model price changed since.
-+	_, oldOwn := billing_setting.GetGroupBillingExpr(snap.PricedGroup, snap.ModelName)
-+	_, newOwn := billing_setting.GetGroupBillingExpr(relayInfo.UsingGroup, snap.ModelName)
++	// Prefer the frozen source flag recorded at pre-consume time so mid-flight
++	// edits to the old group cannot misclassify whether the request started on a
++	// per-group override; keep compatibility for snapshots that only set PricedGroup.
++	oldOwn := snap.PricedByGroupExpr
++	if !oldOwn {
++		if oldExpr, ok := billing_setting.GetGroupBillingExpr(snap.PricedGroup, snap.ModelName); ok && oldExpr == snap.ExprString {
++			oldOwn = true
++		}
++	}
++	newExpr, newOwn := billing_setting.GetGroupBillingExpr(relayInfo.UsingGroup, snap.ModelName)
 +	if !oldOwn && !newOwn {
++		// Neither group has its own price: keep the price frozen at the request
++		// start exactly as upstream does, while always updating PricedGroup.
++		snap.PricedGroup = relayInfo.UsingGroup
++		snap.PricedByGroupExpr = false
 +		return false, nil
 +	}
-+	exprStr, ok := billing_setting.ResolveGroupBillingExpr(relayInfo.UsingGroup, snap.ModelName)
++	exprStr, ok := newExpr, newOwn
++	if !ok {
++		exprStr, ok = billing_setting.GetBillingExpr(snap.ModelName)
++	}
 +	if !ok || exprStr == snap.ExprString {
++		snap.PricedGroup = relayInfo.UsingGroup
++		snap.PricedByGroupExpr = newOwn
 +		return false, nil
 +	}
 +	requestInput := billingexpr.RequestInput{}
@@ -1203,6 +1372,7 @@ index b3d486fa8..69af6d132 100644
 +		quotaBeforeGroup *= snap.PreConsumeMultiplier
 +	}
 +	snap.PricedGroup = relayInfo.UsingGroup
++	snap.PricedByGroupExpr = newOwn
 +	snap.ExprString = exprStr
 +	snap.ExprHash = exprHash
 +	snap.ExprVersion = billingexpr.ExprVersion(exprStr)
@@ -1219,7 +1389,7 @@ index b3d486fa8..69af6d132 100644
  // PrepareTieredBillingForSelectedGroup refreshes routing-dependent billing
  // state before an upstream attempt. An existing session reserves any higher
  // estimate before sending. If the initial group was free and skipped
-@@ -256,6 +314,12 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
+@@ -256,6 +330,12 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
  	} else if snap.EstimatedImageCount != nil {
  		requestInput.ImageCount = snap.EstimatedImageCount
  	}
@@ -1232,7 +1402,7 @@ index b3d486fa8..69af6d132 100644
  
  	tr, err := billingexpr.ComputeTieredQuotaWithRequest(snap, params, requestInput)
  	if err != nil {
-@@ -276,6 +340,24 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
+@@ -276,6 +356,27 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
  
  // A failed evaluation retains the reservation and its estimated billing unit.
  // Successful evaluations always use the actual branch, including zero prices.
@@ -1247,6 +1417,9 @@ index b3d486fa8..69af6d132 100644
 +		}
 +	}
 +	m["size"] = actualSize
++	// 同步清空请求侧 resolution / image_size，防止客户端传 resolution="1K" 短路覆盖真实出图像素档位。
++	delete(m, "resolution")
++	delete(m, "image_size")
 +	encoded, err := common.Marshal(m)
 +	if err != nil {
 +		return body
@@ -1259,13 +1432,15 @@ index b3d486fa8..69af6d132 100644
  		return result.BillingUnit == billingexpr.BillingUnitRequest
 diff --git a/setting/billing_setting/apifoo_group_billing_expr_test.go b/setting/billing_setting/apifoo_group_billing_expr_test.go
 new file mode 100644
-index 000000000..6057c6cd1
+index 000000000..65c00b1a5
 --- /dev/null
 +++ b/setting/billing_setting/apifoo_group_billing_expr_test.go
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,121 @@
 +package billing_setting_test
 +
 +import (
++	"fmt"
++	"sync"
 +	"testing"
 +
 +	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -1330,19 +1505,77 @@ index 000000000..6057c6cd1
 +	_, ok = billing_setting.GetGroupBillingExpr("g1", "m-tier")
 +	assert.False(t, ok)
 +}
++
++func TestApifooGroupBillingExprSnapshotConcurrentAndImmutable(t *testing.T) {
++	saved := map[string]string{}
++	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
++		saved[key] = value
++		return nil
++	}))
++	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
++
++	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
++		"billing_setting.billing_mode":         `{"m-race":"tiered_expr"}`,
++		"billing_setting.billing_expr":         `{"m-race":"tier(\"base\", p * 2 + c * 10)"}`,
++		billing_setting.GroupBillingExprOption: `{"g1::m-race":"tier(\"v0\", p * 3 + c * 15)"}`,
++	}))
++
++	// Returned per-model map must be a clone so caller mutations cannot corrupt the atomic snapshot.
++	got := billing_setting.GetGroupBillingExprsForModel("m-race")
++	require.Equal(t, map[string]string{"g1": `tier("v0", p * 3 + c * 15)`}, got)
++	got["g1"] = "tampered"
++	got["g2"] = "injected"
++	assert.Equal(t, map[string]string{"g1": `tier("v0", p * 3 + c * 15)`}, billing_setting.GetGroupBillingExprsForModel("m-race"))
++
++	// Concurrent hot-reloads + reads + SaveToDB must be completely race-free under -race.
++	var wg sync.WaitGroup
++	stop := make(chan struct{})
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for {
++				select {
++				case <-stop:
++					return
++				default:
++					_, _ = billing_setting.GetGroupBillingExpr("g1", "m-race")
++					_, _ = billing_setting.ResolveGroupBillingExpr("g1", "m-race")
++					_ = billing_setting.GetGroupBillingExprsForModel("m-race")
++				}
++			}
++		}()
++	}
++
++	cfg := config.GlobalConfig.Get("billing_setting")
++	for i := 1; i <= 20; i++ {
++		raw := fmt.Sprintf(`{"g1::m-race":"tier(\"v%d\", p * %d + c * %d)"}`, i, i+1, (i+1)*5)
++		require.NoError(t, config.UpdateConfigFromMap(cfg, map[string]string{"group_billing_expr": raw}))
++		exported := config.GlobalConfig.ExportAllConfigs()
++		assert.Contains(t, exported[billing_setting.GroupBillingExprOption], fmt.Sprintf("v%d", i))
++	}
++	close(stop)
++	wg.Wait()
++}
 diff --git a/setting/billing_setting/tiered_billing.go b/setting/billing_setting/tiered_billing.go
-index a526d6b9d..a88c57484 100644
+index a526d6b9d..bfd7ba00b 100644
 --- a/setting/billing_setting/tiered_billing.go
 +++ b/setting/billing_setting/tiered_billing.go
-@@ -6,6 +6,7 @@ import (
+@@ -1,11 +1,13 @@
+ package billing_setting
+ 
+ import (
++	"encoding/json"
+ 	"fmt"
+ 	"maps"
  	"math"
  	"sort"
  	"strings"
-+	"sync"
++	"sync/atomic"
  
  	"github.com/QuantumNous/new-api/common"
  	"github.com/QuantumNous/new-api/pkg/billingexpr"
-@@ -26,6 +27,10 @@ const (
+@@ -26,19 +28,69 @@ const (
  	maxTaskExprSmokeTests   = 64
  )
  
@@ -1350,25 +1583,72 @@ index a526d6b9d..a88c57484 100644
 +// tiered model's expression, keyed by "group::model".
 +const GroupBillingExprOption = "billing_setting.group_billing_expr"
 +
++// groupBillingExprSnapshot holds an immutable, pre-validated index of per-group
++// billing expressions built when billing_setting.group_billing_expr is loaded.
++type groupBillingExprSnapshot struct {
++	raw     map[string]string
++	byKey   map[string]string
++	byModel map[string]map[string]string
++}
++
++// GroupBillingExprStore (apifoo patch) wraps an atomic snapshot pointer so
++// GlobalConfig reflection marshals/unmarshals billing_setting.group_billing_expr
++// as a JSON object while hot-path lookups stay lock-free, O(1), and race-free.
++type GroupBillingExprStore struct {
++	snap *atomic.Pointer[groupBillingExprSnapshot]
++}
++
++var groupBillingExprSnap atomic.Pointer[groupBillingExprSnapshot]
++
++func (s GroupBillingExprStore) loadSnapshot() *groupBillingExprSnapshot {
++	if s.snap == nil {
++		return nil
++	}
++	return s.snap.Load()
++}
++
++func (s GroupBillingExprStore) MarshalJSON() ([]byte, error) {
++	snap := s.loadSnapshot()
++	if snap == nil || len(snap.raw) == 0 {
++		return []byte("{}"), nil
++	}
++	return json.Marshal(snap.raw)
++}
++
++func (s *GroupBillingExprStore) UnmarshalJSON(data []byte) error {
++	var raw map[string]string
++	if err := json.Unmarshal(data, &raw); err != nil {
++		return err
++	}
++	if s.snap == nil {
++		s.snap = &atomic.Pointer[groupBillingExprSnapshot]{}
++	}
++	s.snap.Store(buildGroupBillingExprSnapshot(raw))
++	return nil
++}
++
  // BillingSetting is managed by config.GlobalConfig.Register.
  // DB keys: billing_setting.billing_mode, billing_setting.billing_expr,
  // billing_setting.plugin_billing_expr
-@@ -33,12 +38,14 @@ type BillingSetting struct {
- 	BillingMode       map[string]string `json:"billing_mode"`
- 	BillingExpr       map[string]string `json:"billing_expr"`
- 	PluginBillingExpr map[string]string `json:"plugin_billing_expr"`
-+	GroupBillingExpr  map[string]string `json:"group_billing_expr"` // apifoo patch: "group::model" -> expression
+ type BillingSetting struct {
+-	BillingMode       map[string]string `json:"billing_mode"`
+-	BillingExpr       map[string]string `json:"billing_expr"`
+-	PluginBillingExpr map[string]string `json:"plugin_billing_expr"`
++	BillingMode       map[string]string     `json:"billing_mode"`
++	BillingExpr       map[string]string     `json:"billing_expr"`
++	PluginBillingExpr map[string]string     `json:"plugin_billing_expr"`
++	GroupBillingExpr  GroupBillingExprStore `json:"group_billing_expr"` // apifoo patch: "group::model" -> expression
  }
  
  var billingSetting = BillingSetting{
  	BillingMode:       make(map[string]string),
  	BillingExpr:       make(map[string]string),
  	PluginBillingExpr: make(map[string]string),
-+	GroupBillingExpr:  make(map[string]string),
++	GroupBillingExpr:  GroupBillingExprStore{snap: &groupBillingExprSnap},
  }
  
  func init() {
-@@ -78,6 +85,95 @@ func GetBillingExpr(model string) (string, bool) {
+@@ -78,6 +130,124 @@ func GetBillingExpr(model string) (string, bool) {
  	return "", false
  }
  
@@ -1381,36 +1661,71 @@ index a526d6b9d..a88c57484 100644
 +// tiered_expr model. An expression that does not compile is ignored so a typo
 +// falls back to the model price instead of failing requests.
 +func GetGroupBillingExpr(group, model string) (string, bool) {
-+	if group == "" || model == "" || len(billingSetting.GroupBillingExpr) == 0 {
++	if group == "" || model == "" {
++		return "", false
++	}
++	snap := billingSetting.GroupBillingExpr.loadSnapshot()
++	if snap == nil || len(snap.byKey) == 0 {
 +		return "", false
 +	}
 +	if GetBillingMode(model) != BillingModeTieredExpr {
 +		return "", false
 +	}
-+	expr, ok := billingSetting.GroupBillingExpr[GroupBillingExprKey(group, model)]
-+	if !ok || strings.TrimSpace(expr) == "" {
-+		return "", false
-+	}
-+	if !groupBillingExprUsable(expr) {
-+		return "", false
-+	}
-+	return expr, true
++	expr, ok := snap.byKey[GroupBillingExprKey(group, model)]
++	return expr, ok
 +}
 +
-+// groupBillingExprValid caches, per expression text, whether a group override
-+// may be used (apifoo patch).
-+var groupBillingExprValid sync.Map
-+
-+// groupBillingExprUsable (apifoo patch) accepts an override only if it
-+// compiles, passes the same smoke test as a saved model expression, and is a
-+// plain token price: request params, image counts, task usage facts and fixed
-+// per-request prices are rejected, because a request that switches into the
-+// group mid-flight was not prepared for them. Rejected ones fall back to the
-+// model price; each distinct expression is checked and logged once.
-+func groupBillingExprUsable(expr string) bool {
-+	if v, ok := groupBillingExprValid.Load(expr); ok {
-+		return v.(bool)
++// buildGroupBillingExprSnapshot (apifoo patch) validates and pre-indexes
++// per-group overrides into an immutable snapshot. Only plain token prices are
++// accepted: request params, image counts, task usage facts and fixed
++// per-request prices are rejected because a request that switches into the
++// group mid-flight was not prepared for them.
++func buildGroupBillingExprSnapshot(raw map[string]string) *groupBillingExprSnapshot {
++	if len(raw) == 0 {
++		return &groupBillingExprSnapshot{}
 +	}
++	rawCopy := make(map[string]string, len(raw))
++	byKey := make(map[string]string, len(raw))
++	byModel := make(map[string]map[string]string)
++	checked := make(map[string]bool, len(raw))
++
++	keys := make([]string, 0, len(raw))
++	for k := range raw {
++		keys = append(keys, k)
++	}
++	sort.Strings(keys)
++
++	for _, key := range keys {
++		expr := raw[key]
++		rawCopy[key] = expr
++		group, model, ok := strings.Cut(key, "::")
++		if !ok || group == "" || model == "" || strings.TrimSpace(expr) == "" {
++			continue
++		}
++		usable, seen := checked[expr]
++		if !seen {
++			usable = validateGroupBillingExpr(expr)
++			checked[expr] = usable
++		}
++		if !usable {
++			continue
++		}
++		byKey[key] = expr
++		m := byModel[model]
++		if m == nil {
++			m = make(map[string]string)
++			byModel[model] = m
++		}
++		m[group] = expr
++	}
++	return &groupBillingExprSnapshot{
++		raw:     rawCopy,
++		byKey:   byKey,
++		byModel: byModel,
++	}
++}
++
++func validateGroupBillingExpr(expr string) bool {
 +	reason := ""
 +	if _, err := billingexpr.CompileFromCache(expr); err != nil {
 +		reason = err.Error()
@@ -1422,12 +1737,11 @@ index a526d6b9d..a88c57484 100644
 +			reason = "only plain token prices are allowed (no param / u / image_count / fixed)"
 +		}
 +	}
-+	ok := reason == ""
-+	if !ok {
++	if reason != "" {
 +		common.SysError(fmt.Sprintf("group billing expr ignored (%s): %s", reason, expr))
++		return false
 +	}
-+	groupBillingExprValid.Store(expr, ok)
-+	return ok
++	return true
 +}
 +
 +// ResolveGroupBillingExpr (apifoo patch) returns the expression a request in
@@ -1442,23 +1756,18 @@ index a526d6b9d..a88c57484 100644
 +// GetGroupBillingExprsForModel (apifoo patch) lists the valid per-group
 +// expressions of model as group -> expression, for pricing display.
 +func GetGroupBillingExprsForModel(model string) map[string]string {
-+	if len(billingSetting.GroupBillingExpr) == 0 {
++	if model == "" || GetBillingMode(model) != BillingModeTieredExpr {
 +		return nil
 +	}
-+	var out map[string]string
-+	for key := range billingSetting.GroupBillingExpr {
-+		group, m, ok := strings.Cut(key, "::")
-+		if !ok || m != model || group == "" {
-+			continue
-+		}
-+		if expr, valid := GetGroupBillingExpr(group, model); valid {
-+			if out == nil {
-+				out = make(map[string]string)
-+			}
-+			out[group] = expr
-+		}
++	snap := billingSetting.GroupBillingExpr.loadSnapshot()
++	if snap == nil || len(snap.byModel) == 0 {
++		return nil
 +	}
-+	return out
++	entries := snap.byModel[model]
++	if len(entries) == 0 {
++		return nil
++	}
++	return maps.Clone(entries)
 +}
 +
  func GetBuiltinBillingExpr(model string) (string, bool) {
@@ -1466,10 +1775,10 @@ index a526d6b9d..a88c57484 100644
  	return expression, ok
 diff --git a/web/src/features/pricing/__tests__/apifoo-group-pricing.test.ts b/web/src/features/pricing/__tests__/apifoo-group-pricing.test.ts
 new file mode 100644
-index 000000000..3c47a3af8
+index 000000000..359f20899
 --- /dev/null
 +++ b/web/src/features/pricing/__tests__/apifoo-group-pricing.test.ts
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,165 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -1587,6 +1896,36 @@ index 000000000..3c47a3af8
 +
 +  test('no group given keeps the previous order', () => {
 +    expect(sortModels([plain, own], SORT_OPTIONS.INPUT_PRICE_LOW).map((m) => m.model_name)).toEqual(['own-in-g', 'plain'])
++  })
++
++  test('selected group and all groups multiply by group_ratio when sorting', () => {
++    // cheapRatio: expression input 10 * ratio 0.2 = 2.0 (cheaper than higherRatio: 5 * 1.0 = 5.0)
++    const cheapRatio = {
++      model_name: 'cheap-ratio',
++      quota_type: 0,
++      billing_mode: 'tiered_expr',
++      billing_expr: 'tier("base", p * 10 + c * 50)',
++      enable_groups: ['vip'],
++      group_ratio: { vip: 0.2 },
++    } as unknown as PricingModel
++    const higherRatio = {
++      model_name: 'higher-ratio',
++      quota_type: 0,
++      billing_mode: 'tiered_expr',
++      billing_expr: 'tier("base", p * 5 + c * 25)',
++      enable_groups: ['vip', 'std'],
++      group_ratio: { vip: 1, std: 1 },
++    } as unknown as PricingModel
++    expect(
++      sortModels([higherRatio, cheapRatio], SORT_OPTIONS.INPUT_PRICE_LOW, undefined, 'vip').map(
++        (m) => m.model_name
++      )
++    ).toEqual(['cheap-ratio', 'higher-ratio'])
++    expect(
++      sortModels([higherRatio, cheapRatio], SORT_OPTIONS.INPUT_PRICE_LOW, undefined, 'all').map(
++        (m) => m.model_name
++      )
++    ).toEqual(['cheap-ratio', 'higher-ratio'])
 +  })
 +})
 +
@@ -1989,14 +2328,15 @@ index 97d838f25..5b136f815 100644
    model: PricingModel,
    selectedGroup?: string
 diff --git a/web/src/features/pricing/lib/filters.ts b/web/src/features/pricing/lib/filters.ts
-index ce9ae2033..84ce0488c 100644
+index ce9ae2033..5b36d1527 100644
 --- a/web/src/features/pricing/lib/filters.ts
 +++ b/web/src/features/pricing/lib/filters.ts
-@@ -31,12 +31,13 @@ import { compileBillingExpression } from './billing-expression/parser'
+@@ -31,12 +31,14 @@ import { compileBillingExpression } from './billing-expression/parser'
  import { visitExpression } from './billing-expression/types'
  import {
    getCardExamplePrice,
 +  getDisplayPricingGroup,
++  getDynamicDisplayGroupRatio,
    getDynamicPricingSummary,
    hasTaskUsageSchema,
    isUnconfiguredTaskUsageModel,
@@ -2007,7 +2347,7 @@ index ce9ae2033..84ce0488c 100644
  import { calculateTokenPrice } from './price'
  
  // ----------------------------------------------------------------------------
-@@ -162,9 +163,13 @@ const PRICE_SORTS: Partial<
+@@ -162,32 +164,46 @@ const PRICE_SORTS: Partial<
   */
  function getSortPrice(
    listedModel: PricingModel,
@@ -2016,14 +2356,54 @@ index ce9ae2033..84ce0488c 100644
 +  group?: string
  ): number | undefined {
 -  const model = withBasePricing(listedModel)
-+  // apifoo patch: sort by the price the card shows — the expression of the group it is priced in
-+  const model = withBasePricing(
-+    getModelForGroup(listedModel, getDisplayPricingGroup(listedModel, group))
-+  )
++  // apifoo patch: sort by the price the card shows — the expression of the group it is priced in times its group ratio
++  const displayGroup = getDisplayPricingGroup(listedModel, group)
++  const model = withBasePricing(getModelForGroup(listedModel, displayGroup))
++  const groupRatio = getDynamicDisplayGroupRatio(model, displayGroup)
    if (kind === 'request') {
-     const example = getCardExamplePrice(model, { tokenUnit: 'M' })
-     if (example) return example.total
-@@ -215,7 +220,8 @@ export function compareModelUsage(
+-    const example = getCardExamplePrice(model, { tokenUnit: 'M' })
+-    if (example) return example.total
++    const example = getCardExamplePrice(model, {
++      tokenUnit: 'M',
++      groupRatioMultiplier: groupRatio,
++    })
++    if (example) return example.total * groupRatio
+   }
+-  const summary = getDynamicPricingSummary(model, { tokenUnit: 'M' })
++  const summary = getDynamicPricingSummary(model, {
++    tokenUnit: 'M',
++    groupRatioMultiplier: groupRatio,
++  })
+   if (kind === 'request') {
+     if (summary) {
+-      return summary.entries.find(
++      const value = summary.entries.find(
+         (entry) => entry.field === 'fixedPrice' || entry.field === 'modelPrice'
+       )?.value
++      return value === undefined ? undefined : value * groupRatio
+     }
+-    return isTokenBasedModel(model) ? undefined : model.model_price
++    return isTokenBasedModel(model) || model.model_price === undefined
++      ? undefined
++      : model.model_price * groupRatio
+   }
+   if (summary) {
+     const field = kind === 'input' ? 'inputPrice' : 'outputPrice'
+-    return summary.entries.find(
++    const value = summary.entries.find(
+       (entry) => entry.field === field && entry.unit === 'token'
+     )?.value
++    return value === undefined ? undefined : value * groupRatio
+   }
+   if (!isTokenBasedModel(model) || isUnconfiguredTaskUsageModel(model)) {
+     return undefined
+   }
+-  return calculateTokenPrice(model, kind, 1)
++  return calculateTokenPrice(model, kind, groupRatio)
+ }
+ 
+ function compareModelNames(a: PricingModel, b: PricingModel): number {
+@@ -215,7 +231,8 @@ export function compareModelUsage(
  export function sortModels(
    models: PricingModel[],
    sortBy: string,
@@ -2033,7 +2413,7 @@ index ce9ae2033..84ce0488c 100644
  ): PricingModel[] {
    const sorted = [...models]
  
-@@ -223,7 +229,7 @@ export function sortModels(
+@@ -223,7 +240,7 @@ export function sortModels(
    if (priceSort) {
      // Extracting the price parses the billing expression, so compute once
      const price = new Map(
@@ -2042,7 +2422,7 @@ index ce9ae2033..84ce0488c 100644
      )
      // Models without this kind of price stay last in both directions
      sorted.sort((a, b) => {
-@@ -280,7 +286,7 @@ export function filterAndSortModels(
+@@ -280,7 +297,7 @@ export function filterAndSortModels(
    result = filterByQuotaType(result, filters.quotaType)
    result = filterByEndpointType(result, filters.endpointType)
    result = filterByTag(result, filters.tag)

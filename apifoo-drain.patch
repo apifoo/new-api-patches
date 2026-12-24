@@ -1,17 +1,17 @@
-From 95943147664db8800c131da543a81e5dfc8512c1 Mon Sep 17 00:00:00 2001
+From f64adfbe271dc52655c21774d268a9d84c3e7ad3 Mon Sep 17 00:00:00 2001
 From: apifoo <ops@api.foo>
-Date: Fri, 18 Dec 2026 21:16:11 +0800
-Subject: [PATCH] apifoo: drain upstream stream on client disconnect (adapted
- for v1.0.0-rc.53)
+Date: Thu, 24 Dec 2026 00:39:45 +0800
+Subject: [PATCH] apifoo-drain: drain upstream on client disconnect, fix retry
+ writer restore and single flush
 
 ---
- .../claude/apifoo_responses_failed_test.go    |  74 ++++
+ .../claude/apifoo_responses_failed_test.go    |  74 +++
  relay/helper/apifoo_nil_error.go              |  19 +
- relay/helper/apifoo_nil_error_test.go         |  41 +++
+ relay/helper/apifoo_nil_error_test.go         |  41 ++
  relay/helper/stream_result.go                 |   2 +
- relay/helper/stream_scanner.go                | 180 ++++++++-
- relay/helper/stream_scanner_drain_test.go     | 345 ++++++++++++++++++
- 6 files changed, 651 insertions(+), 10 deletions(-)
+ relay/helper/stream_scanner.go                | 245 ++++++++-
+ relay/helper/stream_scanner_drain_test.go     | 519 ++++++++++++++++++
+ 6 files changed, 890 insertions(+), 10 deletions(-)
  create mode 100644 relay/channel/claude/apifoo_responses_failed_test.go
  create mode 100644 relay/helper/apifoo_nil_error.go
  create mode 100644 relay/helper/apifoo_nil_error_test.go
@@ -190,7 +190,7 @@ index 4657ca1f8..0fc4d0253 100644
  	r.status.SetEndReason(relaycommon.StreamEndReasonHandlerStop, err)
  	r.stopped = true
 diff --git a/relay/helper/stream_scanner.go b/relay/helper/stream_scanner.go
-index 32d4e7282..6d70755eb 100644
+index 32d4e7282..60cc55bac 100644
 --- a/relay/helper/stream_scanner.go
 +++ b/relay/helper/stream_scanner.go
 @@ -7,8 +7,10 @@ import (
@@ -204,12 +204,15 @@ index 32d4e7282..6d70755eb 100644
  	"time"
  
  	"github.com/QuantumNous/new-api/common"
-@@ -164,6 +166,16 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -164,6 +166,19 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  	receivedBefore := info.ReceivedResponseCount
  	var nonEventText strings.Builder
  
 +	// [apifoo-drain] 客户真实连接的 context。开关打开时，下游各处写入看到的是
 +	// 不会被取消的 context，客户断开由本函数自己盯，断开后继续读完上游拿用量计费。
++	origReq := c.Request
++	var origWriter gin.ResponseWriter
++	var dw *drainWriter
 +	clientCtx := c.Request.Context()
 +	if v, ok := c.Get(drainClientCtxKey); ok {
 +		// 同一请求再次进来（失败重试换渠道）：c.Request 已是不会取消的 context，要用第一次记下的真实连接
@@ -221,17 +224,40 @@ index 32d4e7282..6d70755eb 100644
  	ctx, cancel := context.WithCancel(context.Background())
  
  	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
-@@ -225,6 +237,17 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -216,6 +231,18 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 			}
+ 
+ 			wg.Wait()
++			// [apifoo-drain] 所有流协程退出后恢复客户端真实 context，防止外层重试/换渠道逻辑
++			// 看到被 WithoutCancel 包装的 context 而误以为客户仍在线导致换渠道二次扣费。
++			// 同时恢复原 ResponseWriter，避免残留 drainWriter 在重试重入时跳过 WithoutCancel 与 drainEnabledFor 校验。
++			if dw != nil && dw.isGone() {
++				c.Set(drainClientGoneKey, true)
++			}
++			if origReq != nil && c.Request != origReq {
++				c.Request = origReq.WithContext(clientCtx)
++			}
++			if origWriter != nil && c.Writer != origWriter {
++				c.Writer = origWriter
++			}
+ 		})
+ 	}
+ 	// Ensure gin.Context is not returned to Gin's pool while any stream goroutine can still use it.
+@@ -225,6 +252,21 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  	copyCodexSSEHeaders(c, resp)
  	SetEventStreamHeaders(c)
  
-+	var dw *drainWriter
-+	if existing, ok := c.Writer.(*drainWriter); ok {
-+		// 同一请求再次进来：沿用第一次的 drainWriter（客户已走则 goneCh 已关，马上开始续读计时）
-+		dw = existing
-+	} else if drainEnabledFor(resp) {
-+		dw = newDrainWriter(c.Writer)
-+		c.Writer = dw
++	origWriter = c.Writer
++	if drainEnabledFor(resp) {
++		if existing, ok := c.Writer.(*drainWriter); ok {
++			dw = existing
++		} else {
++			dw = newDrainWriter(c.Writer)
++			c.Writer = dw
++		}
++		if clientCtx.Err() != nil || c.GetBool(drainClientGoneKey) {
++			dw.markGone()
++		}
 +		c.Set(drainClientCtxKey, clientCtx)
 +		c.Request = c.Request.WithContext(context.WithoutCancel(clientCtx))
 +	}
@@ -239,7 +265,7 @@ index 32d4e7282..6d70755eb 100644
  	ctx = context.WithValue(ctx, "stop_chan", stopChan)
  
  	// Handle ping data sending with improved error handling
-@@ -265,7 +288,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -265,7 +307,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  					return
  				case <-stopChan:
  					return
@@ -248,7 +274,7 @@ index 32d4e7282..6d70755eb 100644
  					// 监听客户端断开连接
  					return
  				case <-pingTimeout.C:
-@@ -381,21 +404,57 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -381,21 +423,57 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  	})
  
  	// 主循环等待完成或超时
@@ -315,7 +341,7 @@ index 32d4e7282..6d70755eb 100644
  	// All stream goroutines have joined. Done from a successfully delivered
  	// protocol completion can now correct a cancellation that won while its
  	// callback was still running. Bare EOF and failed writes never qualify.
-@@ -411,3 +470,104 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -411,3 +489,150 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  		logger.LogError(c, common.LogText("stream ended: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
  	}
  }
@@ -326,6 +352,9 @@ index 32d4e7282..6d70755eb 100644
 +
 +// drainClientCtxKey 在 gin context 里记客户真实连接的 context（c.Request 被换成不会取消的之后，重试时靠它认断开）
 +const drainClientCtxKey = "apifoo_drain_client_ctx"
++
++// drainClientGoneKey 在 gin context 里记该请求之前是否已因写失败/断开转入吞写模式（供安全重包装时延续）
++const drainClientGoneKey = "apifoo_drain_client_gone"
 +
 +var drainOnClientGone = os.Getenv("APIFOO_DRAIN_ON_CLIENT_GONE") == "true"
 +
@@ -366,9 +395,12 @@ index 32d4e7282..6d70755eb 100644
 +// 让各协议的流式回调照常往下解析，直到拿到上游最后的用量。
 +type drainWriter struct {
 +	gin.ResponseWriter
-+	gone     atomic.Bool
-+	goneOnce sync.Once
-+	goneCh   chan struct{} // 转入吞写模式时关闭，主循环据此开始续读计时
++	gone         atomic.Bool
++	goneOnce     sync.Once
++	goneCh       chan struct{} // 转入吞写模式时关闭，主循环据此开始续读计时
++	flushMu      sync.Mutex
++	flushCached  bool
++	lastFlushErr error
 +}
 +
 +func newDrainWriter(w gin.ResponseWriter) *drainWriter {
@@ -381,10 +413,40 @@ index 32d4e7282..6d70755eb 100644
 +}
 +func (w *drainWriter) isGone() bool { return w.gone.Load() }
 +
++func unwrapFlushError(w http.ResponseWriter) interface{ FlushError() error } {
++	for w != nil {
++		if fe, ok := w.(interface{ FlushError() error }); ok {
++			return fe
++		}
++		unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
++		if !ok {
++			return nil
++		}
++		w = unwrapper.Unwrap()
++	}
++	return nil
++}
++
++func (w *drainWriter) flushOnceLocked() error {
++	if w.gone.Load() {
++		return nil
++	}
++	w.ResponseWriter.Flush()
++	if fe := unwrapFlushError(w.ResponseWriter); fe != nil {
++		if err := fe.FlushError(); err != nil {
++			w.markGone()
++		}
++	}
++	return nil
++}
++
 +func (w *drainWriter) Write(p []byte) (int, error) {
 +	if w.gone.Load() {
 +		return len(p), nil
 +	}
++	w.flushMu.Lock()
++	w.flushCached = false
++	w.flushMu.Unlock()
 +	if _, err := w.ResponseWriter.Write(p); err != nil {
 +		w.markGone()
 +	}
@@ -395,6 +457,9 @@ index 32d4e7282..6d70755eb 100644
 +	if w.gone.Load() {
 +		return len(s), nil
 +	}
++	w.flushMu.Lock()
++	w.flushCached = false
++	w.flushMu.Unlock()
 +	if _, err := w.ResponseWriter.WriteString(s); err != nil {
 +		w.markGone()
 +	}
@@ -405,27 +470,34 @@ index 32d4e7282..6d70755eb 100644
 +	if w.gone.Load() {
 +		return
 +	}
-+	w.ResponseWriter.Flush()
++	w.flushMu.Lock()
++	defer w.flushMu.Unlock()
++	w.lastFlushErr = w.flushOnceLocked()
++	w.flushCached = true
 +}
 +
 +// FlushError 供 FlushWriter 查写入错误：断开后一律报成功，底层出错则转入吞写模式。
++// 复用紧邻 Flush() 的单次刷新结果，避免每个 SSE chunk 重复底层 Flush()。
 +func (w *drainWriter) FlushError() error {
 +	if w.gone.Load() {
 +		return nil
 +	}
-+	if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil {
-+		w.markGone()
++	w.flushMu.Lock()
++	defer w.flushMu.Unlock()
++	if w.flushCached {
++		w.flushCached = false
++		return w.lastFlushErr
 +	}
-+	return nil
++	return w.flushOnceLocked()
 +}
 +
 +func (w *drainWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 diff --git a/relay/helper/stream_scanner_drain_test.go b/relay/helper/stream_scanner_drain_test.go
 new file mode 100644
-index 000000000..2b85e2d77
+index 000000000..e2db575c9
 --- /dev/null
 +++ b/relay/helper/stream_scanner_drain_test.go
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,519 @@
 +package helper
 +
 +// [apifoo-drain] 客户断开后读完上游再计费的测试
@@ -728,7 +800,10 @@ index 000000000..2b85e2d77
 +	done1 := make(chan struct{})
 +	go func() {
 +		StreamScannerHandler(c, &http.Response{Body: pr1}, info, func(data string, sr *StreamResult) {
-+			_ = StringData(c, data)
++			if err := StringData(c, data); err != nil {
++				sr.Stop(err)
++				return
++			}
 +			if data == "first" {
 +				close(first)
 +			}
@@ -742,15 +817,30 @@ index 000000000..2b85e2d77
 +	_ = pw1.Close()
 +	<-done1
 +	t.Logf("after 1st call: ctx.Err=%v writer=%T", c.Request.Context().Err(), c.Writer)
++	assert.ErrorIs(t, c.Request.Context().Err(), context.Canceled, "1st exit must restore canceled client context")
++	_, stillDrain := c.Writer.(*drainWriter)
++	assert.False(t, stillDrain, "1st exit must restore original ResponseWriter")
 +
-+	// 第二次（重试）：上游一直慢慢出字，不结束
++	// 第二次（重试）：上游一直慢慢出字，不结束；回调显式检查 StringData 错误并 sr.Stop(err) 防止回归被掩盖
 +	pr2, pw2 := io.Pipe()
 +	defer pw2.Close()
 +	info2 := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
 +	done2 := make(chan struct{})
++	var mu2 sync.Mutex
++	var seen2 int
++	var writeErr2 error
 +	go func() {
 +		StreamScannerHandler(c, &http.Response{Body: pr2}, info2, func(data string, sr *StreamResult) {
-+			_ = StringData(c, data)
++			if err := StringData(c, data); err != nil {
++				mu2.Lock()
++				writeErr2 = err
++				mu2.Unlock()
++				sr.Stop(err)
++				return
++			}
++			mu2.Lock()
++			seen2++
++			mu2.Unlock()
 +		})
 +		close(done2)
 +	}()
@@ -764,12 +854,168 @@ index 000000000..2b85e2d77
 +	}()
 +	select {
 +	case <-done2:
++		mu2.Lock()
++		gotSeen := seen2
++		gotErr := writeErr2
++		mu2.Unlock()
++		assert.NoError(t, gotErr, "2nd call StringData must not fail with canceled client ctx")
++		assert.Greater(t, gotSeen, 0, "2nd call must keep reading upstream chunks during drain window")
 +		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info2.StreamStatus.EndReason)
++		_, stillDrain2 := c.Writer.(*drainWriter)
++		assert.False(t, stillDrain2, "2nd exit must also restore original ResponseWriter")
 +	case <-time.After(700 * time.Millisecond):
 +		t.Errorf("2nd call still running after 7x maxDrainDuration: client gone never noticed, 30-min cap not applied")
 +		_ = pw2.Close()
 +		<-done2
 +	}
++}
++
++// 重试换到不在 APIFOO_DRAIN_HOSTS 名单内的渠道时，不能沿用上次残留的 drainWriter，必须立即按官方行为停止
++func TestDrain_RetryReentryRespectsHostAllowlist(t *testing.T) {
++	withDrain(t, true)
++	oldHosts := drainHosts
++	drainHosts = parseDrainHosts("relay-a.example")
++	t.Cleanup(func() { drainHosts = oldHosts })
++
++	ctx, cancel := context.WithCancel(context.Background())
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
++
++	pr1, pw1 := io.Pipe()
++	info1 := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
++	first := make(chan struct{})
++	done1 := make(chan struct{})
++	go func() {
++		req1 := httptest.NewRequest(http.MethodPost, "https://relay-a.example/v1/responses", nil)
++		StreamScannerHandler(c, &http.Response{Body: pr1, Request: req1}, info1, func(data string, sr *StreamResult) {
++			if err := StringData(c, data); err != nil {
++				sr.Stop(err)
++				return
++			}
++			if data == "first" {
++				close(first)
++			}
++		})
++		close(done1)
++	}()
++	_, _ = io.WriteString(pw1, "data: first\n")
++	<-first
++	cancel()
++	time.Sleep(20 * time.Millisecond)
++	_ = pw1.Close()
++	<-done1
++
++	pr2, pw2 := io.Pipe()
++	defer pw2.Close()
++	info2 := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
++	done2 := make(chan struct{})
++	go func() {
++		req2 := httptest.NewRequest(http.MethodPost, "https://api.openai.com/v1/responses", nil)
++		StreamScannerHandler(c, &http.Response{Body: pr2, Request: req2}, info2, func(data string, sr *StreamResult) {
++			if err := StringData(c, data); err != nil {
++				sr.Stop(err)
++				return
++			}
++		})
++		close(done2)
++	}()
++	select {
++	case <-done2:
++		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info2.StreamStatus.EndReason)
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("non-allowlisted retry host should stop immediately when client is already canceled")
++	}
++}
++
++type countingFlushWriter struct {
++	gin.ResponseWriter
++	flushCalls    int
++	flushErrCalls int
++	flushErr      error
++}
++
++func (w *countingFlushWriter) Flush() {
++	w.flushCalls++
++	w.ResponseWriter.Flush()
++}
++
++func (w *countingFlushWriter) FlushError() error {
++	w.flushErrCalls++
++	return w.flushErr
++}
++
++type plainCountingFlushWriter struct {
++	gin.ResponseWriter
++	flushCalls int
++}
++
++func (w *plainCountingFlushWriter) Flush() {
++	w.flushCalls++
++	w.ResponseWriter.Flush()
++}
++
++// 性能优化回归：FlushWriter 每次 SSE chunk 只刷新底层一次（缓存结果给 FlushError），且能正确捕获底层 FlushError 失败
++func TestDrain_FlushWriterSingleFlushAndErrorDetection(t *testing.T) {
++	// 1. 普通 writer（无 FlushError）：FlushWriter 仅触发 1 次底层 Flush()
++	rec1 := httptest.NewRecorder()
++	c1, _ := gin.CreateTestContext(rec1)
++	c1.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
++	pw := &plainCountingFlushWriter{ResponseWriter: c1.Writer}
++	dw1 := newDrainWriter(pw)
++	c1.Writer = dw1
++	require.NoError(t, StringData(c1, "chunk1"))
++	require.NoError(t, StringData(c1, "chunk2"))
++	assert.Equal(t, 2, pw.flushCalls, "each SSE chunk must flush underlying writer exactly once")
++
++	// 2. 带 FlushError 的 writer：正常时每次只刷新 1 次；底层 FlushError 报错时立即转入 gone 模式吞写
++	rec2 := httptest.NewRecorder()
++	c2, _ := gin.CreateTestContext(rec2)
++	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
++	cw := &countingFlushWriter{ResponseWriter: c2.Writer}
++	dw2 := newDrainWriter(cw)
++	c2.Writer = dw2
++	require.NoError(t, StringData(c2, "ok"))
++	assert.Equal(t, 1, cw.flushCalls)
++	assert.Equal(t, 1, cw.flushErrCalls)
++	assert.False(t, dw2.isGone())
++
++	cw.flushErr = errors.New("broken pipe on flush")
++	require.NoError(t, StringData(c2, "fail-flush"))
++	assert.True(t, dw2.isGone(), "underlying FlushError failure must switch drainWriter into gone mode")
++	// 转入 gone 模式后不再触碰底层 Flush
++	require.NoError(t, StringData(c2, "after-gone"))
++	assert.Equal(t, 2, cw.flushCalls)
++	assert.Equal(t, 2, cw.flushErrCalls)
++}
++
++func TestDrain_RestoresClientContextOnExit(t *testing.T) {
++	withDrain(t, true)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	c, _ := gin.CreateTestContext(httptest.NewRecorder())
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
++	pr, pw := io.Pipe()
++	info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
++	first := make(chan struct{})
++	done := make(chan struct{})
++	go func() {
++		StreamScannerHandler(c, &http.Response{Body: pr}, info, func(data string, sr *StreamResult) {
++			_ = StringData(c, data)
++			if data == "first" {
++				close(first)
++			}
++		})
++		close(done)
++	}()
++	_, _ = io.WriteString(pw, "data: first\n")
++	<-first
++	cancel()
++	time.Sleep(30 * time.Millisecond)
++	_, _ = io.WriteString(pw, "data: [DONE]\n")
++	_ = pw.Close()
++	<-done
++	assert.ErrorIs(t, c.Request.Context().Err(), context.Canceled, "exiting StreamScannerHandler must restore canceled client context")
 +}
 -- 
 2.53.0
