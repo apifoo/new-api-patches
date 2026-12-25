@@ -1,18 +1,18 @@
-From b04250a81c7724a20b79028ee963007358ff5e55 Mon Sep 17 00:00:00 2001
-From: apifoo <ops@api.foo>
-Date: Thu, 24 Dec 2026 00:52:44 +0800
-Subject: [PATCH] apifoo-async-image: 50s graceful cancel shutdown, 512KB Redis
- spill, FileSource cleanup, pre-auth body guard, env redaction
+From 115de8c09dcce48c955cbe997a357caf49c3d90c Mon Sep 17 00:00:00 2001
+From: fengkuangyenan <fengkuangyenan@gmail.com>
+Date: Fri, 25 Dec 2026 19:13:52 +0800
+Subject: [PATCH] apifoo-async-image: raise image cap to 256MB (env
+ configurable), streaming base64 decode, preserve failed final Gemini image
 
 ---
- controller/apifoo_async_gemini.go      |  994 +++++++++++++++++++
- controller/apifoo_async_gemini_test.go |  477 +++++++++
- controller/apifoo_async_image.go       | 1224 ++++++++++++++++++++++++
- controller/apifoo_async_image_test.go  |  802 ++++++++++++++++
+ controller/apifoo_async_gemini.go      | 1005 +++++++++++++++++++
+ controller/apifoo_async_gemini_test.go |  570 +++++++++++
+ controller/apifoo_async_image.go       | 1271 ++++++++++++++++++++++++
+ controller/apifoo_async_image_test.go  |  830 ++++++++++++++++
  main.go                                |    9 +
  router/relay-router.go                 |   18 +
  router/task-plugin-protocol-router.go  |   20 +
- 7 files changed, 3544 insertions(+)
+ 7 files changed, 3723 insertions(+)
  create mode 100644 controller/apifoo_async_gemini.go
  create mode 100644 controller/apifoo_async_gemini_test.go
  create mode 100644 controller/apifoo_async_image.go
@@ -20,10 +20,10 @@ Subject: [PATCH] apifoo-async-image: 50s graceful cancel shutdown, 512KB Redis
 
 diff --git a/controller/apifoo_async_gemini.go b/controller/apifoo_async_gemini.go
 new file mode 100644
-index 000000000..dd11130e9
+index 0000000..b4572a3
 --- /dev/null
 +++ b/controller/apifoo_async_gemini.go
-@@ -0,0 +1,994 @@
+@@ -0,0 +1,1005 @@
 +package controller
 +
 +import (
@@ -745,6 +745,8 @@ index 000000000..dd11130e9
 +
 +	var outputs []apifooGeminiOutput
 +	var thoughtOutputs []apifooGeminiOutput
++	finalFailed := 0
++	firstFinalReason := ""
 +	imgIdx := 0
 +	changed := false
 +	for ci, cand := range candidates {
@@ -798,6 +800,12 @@ index 000000000..dd11130e9
 +			}
 +			skipPart := func(reason string) {
 +				common.SysLog(fmt.Sprintf("apifoo async gemini: operation %s candidate %d part %d (thought=%v) skipped: %s", id, ci, pi, isThought, reason))
++				if !isThought {
++					finalFailed++
++					if firstFinalReason == "" {
++						firstFinalReason = reason
++					}
++				}
 +				if isThought || len(rawInline) > 8192 {
 +					delete(part, inlineKey)
 +					parts[pi] = part
@@ -883,6 +891,9 @@ index 000000000..dd11130e9
 +	out, err := json.Marshal(envelope)
 +	if err != nil {
 +		return nil, nil, err
++	}
++	if len(outputs) == 0 && finalFailed > 0 {
++		return nil, nil, fmt.Errorf("failed to store %d final image part(s): %s", finalFailed, firstFinalReason)
 +	}
 +	if len(outputs) == 0 && len(thoughtOutputs) > 0 {
 +		outputs = thoughtOutputs
@@ -1016,14 +1027,14 @@ index 000000000..dd11130e9
 +}
 +
 +func decodeApifooGeminiBase64(s string) ([]byte, error) {
-+	return apifooDecodeBase64Limited(s, apifooAsyncImageMaxDownload)
++	return apifooDecodeBase64Limited(s, apifooAsyncImageMaxDownloadBytes())
 +}
 diff --git a/controller/apifoo_async_gemini_test.go b/controller/apifoo_async_gemini_test.go
 new file mode 100644
-index 000000000..b5aeb3daa
+index 0000000..aff008c
 --- /dev/null
 +++ b/controller/apifoo_async_gemini_test.go
-@@ -0,0 +1,477 @@
+@@ -0,0 +1,570 @@
 +package controller
 +
 +import (
@@ -1501,12 +1512,105 @@ index 000000000..b5aeb3daa
 +	}
 +	t.Fatalf("operation did not finish in time")
 +}
++
++// Regression (2026-12-25 8K PNG): When a thought=false final image exceeds the
++// download cap or fails to store, it must NEVER be silently stripped into {}
++// with no outputs; instead, apifooGeminiStoreMedia returns an error so the full
++// unmodified upstream response spills to <id>-response.json (preserving the
++// paid image bytes). Under the default 256MB cap, the same large PNG stores
++// normally.
++func TestApifooAsyncGemini_FailedFinalImageSpillsIntactAndNeverStripsToEmpty(t *testing.T) {
++	pngHdr := apifooTestPNG(t)
++	// Build a ~1.2 MiB payload with valid PNG header so http.DetectContentType returns image/png.
++	bigPNG := make([]byte, 1200<<10)
++	copy(bigPNG, pngHdr)
++	bigB64 := base64.StdEncoding.EncodeToString(bigPNG)
++	draftB64 := base64.StdEncoding.EncodeToString(pngHdr)
++
++	// Sub-case 1: Cap lowered to 1 MB + thought draft present + final image > 1 MB.
++	// Must NOT silently strip final part to {} or substitute the thought draft.
++	t.Run("oversized final image spills intact response", func(t *testing.T) {
++		t.Setenv("APIFOO_ASYNC_IMAGE_MAX_DOWNLOAD_MB", "1")
++		r, _, store, mu := setupGeminiOpTestEnv(t, func(c *gin.Context) {
++			c.Data(http.StatusOK, "application/json", []byte(`{"candidates":[{"content":{"role":"model","parts":[`+
++				`{"thought":true,"inlineData":{"mimeType":"image/png","data":"`+draftB64+`"}},`+
++				`{"inlineData":{"mimeType":"image/png","data":"`+bigB64+`"}}`+
++				`]}}]}`))
++		})
++		w := httptest.NewRecorder()
++		req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-nano-banana-3:asyncGenerateContent", strings.NewReader(`{"contents":[]}`))
++		req.Header.Set("Content-Type", "application/json")
++		r.ServeHTTP(w, req)
++		if w.Code != http.StatusAccepted {
++			t.Fatalf("submit got %d", w.Code)
++		}
++		var sub struct{ OperationID string `json:"operation_id"` }
++		_ = json.Unmarshal(w.Body.Bytes(), &sub)
++
++		deadline := time.Now().Add(3 * time.Second)
++		for time.Now().Before(deadline) {
++			mu.Lock()
++			rec := store[sub.OperationID]
++			mu.Unlock()
++			if rec != nil && rec.Done {
++				if strings.Contains(string(rec.Response), `"parts":[{}]`) {
++					t.Fatalf("final image was silently stripped to empty object: %s", string(rec.Response))
++				}
++				if len(rec.Outputs) != 0 {
++					t.Fatalf("must not substitute thought draft as final output when final image failed: %+v", rec.Outputs)
++				}
++				if !strings.Contains(string(rec.Response), sub.OperationID+"-response.json") {
++					t.Fatalf("expected stored_response_url fallback, got: %s", string(rec.Response))
++				}
++				fw := httptest.NewRecorder()
++				r.ServeHTTP(fw, httptest.NewRequest(http.MethodGet, "/v1beta/media/"+sub.OperationID+"-response.json", nil))
++				if fw.Code != http.StatusOK || !strings.Contains(fw.Body.String(), bigB64[:128]) {
++					t.Fatalf("spilled response missing intact final image: http=%d len=%d", fw.Code, fw.Body.Len())
++				}
++				return
++			}
++			time.Sleep(15 * time.Millisecond)
++		}
++		t.Fatalf("operation did not finish in time")
++	})
++
++	// Sub-case 2: Default 256 MB cap stores the large PNG cleanly as media file.
++	t.Run("default 256MB cap stores large image cleanly", func(t *testing.T) {
++		r, _, store, mu := setupGeminiOpTestEnv(t, func(c *gin.Context) {
++			c.Data(http.StatusOK, "application/json", []byte(`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"`+bigB64+`"}}]}}]}`))
++		})
++		w := httptest.NewRecorder()
++		req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-nano-banana-3:asyncGenerateContent", strings.NewReader(`{"contents":[]}`))
++		req.Header.Set("Content-Type", "application/json")
++		r.ServeHTTP(w, req)
++		if w.Code != http.StatusAccepted {
++			t.Fatalf("submit got %d", w.Code)
++		}
++		var sub struct{ OperationID string `json:"operation_id"` }
++		_ = json.Unmarshal(w.Body.Bytes(), &sub)
++
++		deadline := time.Now().Add(3 * time.Second)
++		for time.Now().Before(deadline) {
++			mu.Lock()
++			rec := store[sub.OperationID]
++			mu.Unlock()
++			if rec != nil && rec.Done {
++				if rec.State != apifooGeminiOpStateSucceeded || len(rec.Outputs) != 1 || !strings.HasSuffix(rec.Outputs[0].URL, "-0.png") {
++					t.Fatalf("expected stored -0.png output, got state=%s outputs=%+v resp=%s", rec.State, rec.Outputs, string(rec.Response))
++				}
++				return
++			}
++			time.Sleep(15 * time.Millisecond)
++		}
++		t.Fatalf("operation did not finish in time")
++	})
++}
 diff --git a/controller/apifoo_async_image.go b/controller/apifoo_async_image.go
 new file mode 100644
-index 000000000..473d5e6a1
+index 0000000..546ae1f
 --- /dev/null
 +++ b/controller/apifoo_async_image.go
-@@ -0,0 +1,1224 @@
+@@ -0,0 +1,1271 @@
 +package controller
 +
 +// apifoo async image tasks (api.foo patch apifoo-async-image).
@@ -1530,6 +1634,7 @@ index 000000000..473d5e6a1
 +//   APIFOO_ASYNC_IMAGE_MAX_INFLIGHT          tasks running at once per process (default 200)
 +//   APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_PER_USER tasks running at once per user (default 20)
 +//   APIFOO_ASYNC_IMAGE_MAX_INFLIGHT_MB       request bodies held by running tasks (default 1024)
++//   APIFOO_ASYNC_IMAGE_MAX_DOWNLOAD_MB       max decoded/downloaded bytes per image (default 256)
 +// Redis is required: the task records live there for 24 hours.
 +
 +import (
@@ -1583,10 +1688,11 @@ index 000000000..473d5e6a1
 +	// reports it as failed instead of "processing" forever.
 +	apifooAsyncImageMaxLife             = 60 * time.Minute
 +	apifooAsyncImageShutdownWait        = 50 * time.Second
-+	apifooAsyncImageCancelGraceDefault  = 8 * time.Second
-+	apifooAsyncImageFileKeep            = apifooAsyncImageTTL + time.Hour
-+	apifooAsyncImageMaxDownload         = 64 << 20
-+	apifooAsyncImageMaxRedisResultBytes = 512 << 10
++	apifooAsyncImageCancelGraceDefault   = 8 * time.Second
++	apifooAsyncImageFileKeep             = apifooAsyncImageTTL + time.Hour
++	apifooAsyncImageMaxDownloadDefaultMB = 256
++	apifooAsyncImageMaxDownload          = apifooAsyncImageMaxDownloadDefaultMB << 20
++	apifooAsyncImageMaxRedisResultBytes  = 512 << 10
 +	apifooAsyncImageRedisPrefix         = "apifoo:imgtask:"
 +	apifooAsyncImageDefaultDir          = "/data/async-images"
 +)
@@ -1670,6 +1776,14 @@ index 000000000..473d5e6a1
 +		return n
 +	}
 +	return def
++}
++
++func apifooAsyncImageMaxDownloadBytes() int64 {
++	mb := apifooAsyncImageEnvInt("APIFOO_ASYNC_IMAGE_MAX_DOWNLOAD_MB", apifooAsyncImageMaxDownloadDefaultMB)
++	if mb > 1024 {
++		mb = 1024
++	}
++	return mb << 20
 +}
 +
 +func apifooAsyncImagePublicBase(c *gin.Context) string {
@@ -2489,36 +2603,73 @@ index 000000000..473d5e6a1
 +	return out, firstURL, nil
 +}
 +
-+// apifooDecodeBase64Limited decodes base64 while enforcing maxBytes before
-+// allocating the decoded output buffer to protect against memory spikes.
-+func apifooDecodeBase64Limited(encoded string, maxBytes int) ([]byte, error) {
-+	cleaned := strings.NewReplacer("\r", "", "\n", "", " ", "", "\t", "").Replace(encoded)
-+	if base64.StdEncoding.DecodedLen(len(cleaned)) > maxBytes+2 {
-+		return nil, errors.New("image is too large")
++// apifooBase64CleanReader streams base64 input while stripping whitespace and '='
++// padding and translating URL-safe characters ('-'/'_') to standard base64,
++// avoiding an extra full-string copy on large 8K image payloads.
++type apifooBase64CleanReader struct {
++	s string
++	i int
++}
++
++func (r *apifooBase64CleanReader) Read(p []byte) (int, error) {
++	n := 0
++	for r.i < len(r.s) && n < len(p) {
++		ch := r.s[r.i]
++		r.i++
++		switch ch {
++		case ' ', '\t', '\r', '\n', '=':
++			continue
++		case '-':
++			ch = '+'
++		case '_':
++			ch = '/'
++		}
++		p[n] = ch
++		n++
 +	}
-+	var (
-+		data []byte
-+		err  error
-+	)
-+	if data, err = base64.StdEncoding.DecodeString(cleaned); err != nil {
-+		if data, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(cleaned, "=")); err != nil {
-+			data, err = base64.URLEncoding.DecodeString(cleaned)
++	if n == 0 {
++		return 0, io.EOF
++	}
++	return n, nil
++}
++
++// apifooDecodeBase64Limited decodes base64 while enforcing maxBytes to protect
++// against memory spikes and avoiding full-string copies for large 8K images.
++func apifooDecodeBase64Limited(encoded string, maxBytes int64) ([]byte, error) {
++	if maxBytes <= 0 {
++		maxBytes = apifooAsyncImageMaxDownloadBytes()
++	}
++	var prealloc int
++	if !strings.ContainsAny(encoded, " \t\r\n") {
++		trimmed := strings.TrimRight(encoded, "=")
++		if !strings.ContainsRune(trimmed, '=') {
++			decodedLen := int64(base64.RawStdEncoding.DecodedLen(len(trimmed)))
++			if decodedLen > maxBytes {
++				return nil, errors.New("image is too large")
++			}
++			prealloc = int(decodedLen)
 +		}
 +	}
-+	if err != nil {
++	var buf bytes.Buffer
++	if prealloc > 0 {
++		buf.Grow(prealloc)
++	}
++	dec := base64.NewDecoder(base64.RawStdEncoding, &apifooBase64CleanReader{s: encoded})
++	if _, err := io.Copy(&buf, io.LimitReader(dec, maxBytes+1)); err != nil {
 +		return nil, err
 +	}
-+	if len(data) > maxBytes {
++	if int64(buf.Len()) > maxBytes {
 +		return nil, errors.New("image is too large")
 +	}
-+	return data, nil
++	return buf.Bytes(), nil
 +}
 +
 +func apifooAsyncImageFetch(ctx context.Context, item map[string]json.RawMessage) ([]byte, string, error) {
++	maxDownload := apifooAsyncImageMaxDownloadBytes()
 +	if raw, ok := item["b64_json"]; ok {
 +		var encoded string
 +		if err := json.Unmarshal(raw, &encoded); err == nil && encoded != "" {
-+			data, err := apifooDecodeBase64Limited(encoded, apifooAsyncImageMaxDownload)
++			data, err := apifooDecodeBase64Limited(encoded, maxDownload)
 +			if err != nil {
 +				return nil, "", fmt.Errorf("decode b64_json: %w", err)
 +			}
@@ -2542,7 +2693,7 @@ index 000000000..473d5e6a1
 +		if comma < 0 || !strings.Contains(rawURL[:comma], ";base64") {
 +			return nil, "", errors.New("unsupported data url")
 +		}
-+		data, err := apifooDecodeBase64Limited(rawURL[comma+1:], apifooAsyncImageMaxDownload)
++		data, err := apifooDecodeBase64Limited(rawURL[comma+1:], maxDownload)
 +		if err != nil {
 +			return nil, "", fmt.Errorf("decode data url: %w", err)
 +		}
@@ -2575,11 +2726,11 @@ index 000000000..473d5e6a1
 +	if resp.StatusCode != http.StatusOK {
 +		return nil, "", fmt.Errorf("download image: HTTP %d", resp.StatusCode)
 +	}
-+	data, err := io.ReadAll(io.LimitReader(resp.Body, apifooAsyncImageMaxDownload+1))
++	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownload+1))
 +	if err != nil {
 +		return nil, "", err
 +	}
-+	if len(data) > apifooAsyncImageMaxDownload {
++	if int64(len(data)) > maxDownload {
 +		return nil, "", errors.New("image is too large")
 +	}
 +	ext, ok := apifooAsyncImageExt(data)
@@ -2733,10 +2884,10 @@ index 000000000..473d5e6a1
 +}
 diff --git a/controller/apifoo_async_image_test.go b/controller/apifoo_async_image_test.go
 new file mode 100644
-index 000000000..970e47cc4
+index 0000000..d3ef4b7
 --- /dev/null
 +++ b/controller/apifoo_async_image_test.go
-@@ -0,0 +1,802 @@
+@@ -0,0 +1,830 @@
 +package controller
 +
 +import (
@@ -3483,15 +3634,43 @@ index 000000000..970e47cc4
 +}
 +
 +// P1-7 & P2-15: Background tasks detach parent FileSources, clean up their own
-+// FileSources on exit, and reject base64 payloads above 64MB before decoding.
++// FileSources on exit, and enforce configurable base64 download limits without
++// full-string copies (256MB default for 8K lossless PNGs).
 +func TestApifooAsyncImage_FileSourceCleanupAndBase64Cap(t *testing.T) {
-+	// 1. Base64 > 64MB is rejected before allocation
-+	oversized := strings.Repeat("A", (apifooAsyncImageMaxDownload+1024)*4/3)
-+	if _, err := apifooDecodeBase64Limited(oversized, apifooAsyncImageMaxDownload); err == nil || !strings.Contains(err.Error(), "too large") {
-+		t.Fatalf("expected too large error for >64MB base64, got %v", err)
++	// 1. Default cap is 256MB, env override works and caps at 1024MB.
++	if got := apifooAsyncImageMaxDownloadBytes(); got != 256<<20 {
++		t.Fatalf("default max download = %d, want %d", got, 256<<20)
++	}
++	t.Setenv("APIFOO_ASYNC_IMAGE_MAX_DOWNLOAD_MB", "128")
++	if got := apifooAsyncImageMaxDownloadBytes(); got != 128<<20 {
++		t.Fatalf("env max download = %d, want %d", got, 128<<20)
++	}
++	t.Setenv("APIFOO_ASYNC_IMAGE_MAX_DOWNLOAD_MB", "99999")
++	if got := apifooAsyncImageMaxDownloadBytes(); got != 1024<<20 {
++		t.Fatalf("clamped max download = %d, want %d", got, 1024<<20)
++	}
++	t.Setenv("APIFOO_ASYNC_IMAGE_MAX_DOWNLOAD_MB", "")
++
++	// 2. Streaming decoder enforces maxBytes for both clean and whitespace-padded base64
++	//    and supports standard, raw, and URL-safe base64.
++	const smallCap = 64 << 10
++	oversizedClean := strings.Repeat("A", (smallCap+1024)*4/3)
++	if _, err := apifooDecodeBase64Limited(oversizedClean, smallCap); err == nil || !strings.Contains(err.Error(), "too large") {
++		t.Fatalf("expected too large error for clean base64 > cap, got %v", err)
++	}
++	oversizedWhitespace := strings.Repeat("AAAA\n", (smallCap/3)+100)
++	if _, err := apifooDecodeBase64Limited(oversizedWhitespace, smallCap); err == nil || !strings.Contains(err.Error(), "too large") {
++		t.Fatalf("expected too large error for whitespace base64 > cap, got %v", err)
++	}
++	pngData := apifooTestPNG(t)
++	urlB64 := base64.RawURLEncoding.EncodeToString(pngData)
++	withSpace := urlB64[:8] + "\r\n  " + urlB64[8:]
++	decoded, err := apifooDecodeBase64Limited(withSpace, smallCap)
++	if err != nil || !bytes.Equal(decoded, pngData) {
++		t.Fatalf("streaming URL-safe/whitespace base64 decode failed: err=%v len=%d", err, len(decoded))
 +	}
 +
-+	// 2. Parent FileSource is detached from taskCtx, and taskCtx FileSource is cleaned on exit
++	// 3. Parent FileSource is detached from taskCtx, and taskCtx FileSource is cleaned on exit
 +	parentFile := filepath.Join(t.TempDir(), "parent.tmp")
 +	childFile := filepath.Join(t.TempDir(), "child.tmp")
 +	if err := os.WriteFile(parentFile, []byte("p"), 0o600); err != nil {
@@ -3540,7 +3719,7 @@ index 000000000..970e47cc4
 +	}
 +}
 diff --git a/main.go b/main.go
-index 427cfb2f1..eb0790405 100644
+index 427cfb2..eb07904 100644
 --- a/main.go
 +++ b/main.go
 @@ -256,6 +256,14 @@ func main() {
@@ -3567,7 +3746,7 @@ index 427cfb2f1..eb0790405 100644
  	if common.DataExportEnabled {
  		model.SaveQuotaDataCache()
 diff --git a/router/relay-router.go b/router/relay-router.go
-index ea907aceb..b06c42b36 100644
+index ea907ac..b06c42b 100644
 --- a/router/relay-router.go
 +++ b/router/relay-router.go
 @@ -17,6 +17,18 @@ func SetRelayRouter(router *gin.Engine) {
@@ -3610,7 +3789,7 @@ index ea907aceb..b06c42b36 100644
  		})
  	}
 diff --git a/router/task-plugin-protocol-router.go b/router/task-plugin-protocol-router.go
-index 1b183b702..d766ecf46 100644
+index 1b183b7..d766ecf 100644
 --- a/router/task-plugin-protocol-router.go
 +++ b/router/task-plugin-protocol-router.go
 @@ -24,6 +24,26 @@ func SetTaskPluginProtocolRouter(router *gin.Engine) {
