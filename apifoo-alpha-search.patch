@@ -1,17 +1,3 @@
-From 6ac32fc5fdc70ddc83bf20bf8e4bf05647197628 Mon Sep 17 00:00:00 2001
-From: apifoo <ops@api.foo>
-Date: Thu, 24 Dec 2026 00:53:18 +0800
-Subject: [PATCH] apifoo-alpha-search: cache parsed APIFOO_ALPHA_SEARCH_HOSTS
- atomically
-
----
- relay/alpha_search_handler.go     |   3 +-
- relay/apifoo_alpha_search.go      |  94 +++++++++++++++++++++
- relay/apifoo_alpha_search_test.go | 132 ++++++++++++++++++++++++++++++
- 3 files changed, 228 insertions(+), 1 deletion(-)
- create mode 100644 relay/apifoo_alpha_search.go
- create mode 100644 relay/apifoo_alpha_search_test.go
-
 diff --git a/relay/alpha_search_handler.go b/relay/alpha_search_handler.go
 index 73f285637..cc95dd93d 100644
 --- a/relay/alpha_search_handler.go
@@ -28,7 +14,7 @@ index 73f285637..cc95dd93d 100644
  				errors.New("channel does not support /v1/alpha/search"),
 diff --git a/relay/apifoo_alpha_search.go b/relay/apifoo_alpha_search.go
 new file mode 100644
-index 000000000..a3b846f7d
+index 000000000..51ce34bf4
 --- /dev/null
 +++ b/relay/apifoo_alpha_search.go
 @@ -0,0 +1,94 @@
@@ -37,8 +23,8 @@ index 000000000..a3b846f7d
 +// apifoo-alpha-search：让「OpenAI 类型、地址在 APIFOO_ALPHA_SEARCH_HOSTS 名单里」的渠道也能转发
 +// Codex 独立联网搜索 POST /v1/alpha/search。
 +//
-+// 官方只放行 Sub2API / NewAPI / Codex / 高级自定义类型的渠道（OpenAI 官方接口没有这个地址）。
-+// 从上游中转站（Sub2API 类，自己支持 /v1/alpha/search）接入、但建成 OpenAI 类型的渠道，改渠道类型会连带改变
++// 官方只放行部分专用类型渠道（OpenAI 官方接口没有这个地址）。
++// 从支持 /v1/alpha/search 的上游中转站接入、但建成 OpenAI 类型的渠道，改渠道类型会连带改变
 +// 普通聊天的转发方式（思考档位后缀等），所以只在这里按地址放行。
 +//
 +// APIFOO_ALPHA_SEARCH_HOSTS：逗号分隔的上游域名，按域名后缀匹配（relay-a.example 也认 www.relay-a.example）。
@@ -264,6 +250,3 @@ index 000000000..8654707ef
 +		})
 +	}
 +}
--- 
-2.53.0
-

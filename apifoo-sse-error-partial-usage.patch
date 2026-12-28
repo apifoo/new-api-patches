@@ -1,25 +1,9 @@
-From a9ae51ea5c4548506107e9a1a23eda4853a0b3f0 Mon Sep 17 00:00:00 2001
-From: apifoo <ops@api.foo>
-Date: Thu, 24 Dec 2026 00:57:12 +0800
-Subject: [PATCH] apifoo-sse-error-partial-usage: emit Responses error frames
- on !handled fallback, drop dead SkipRetry
-
----
- .../claude/apifoo_sse_error_partial_usage.go  | 116 ++++++
- .../apifoo_sse_error_partial_usage_test.go    | 358 ++++++++++++++++++
- relay/channel/claude/relay-claude.go          |  13 +-
- relay/channel/claude/relay_claude_test.go     |  11 +-
- relay/channel/claude/relay_responses.go       |  20 +-
- 5 files changed, 507 insertions(+), 11 deletions(-)
- create mode 100644 relay/channel/claude/apifoo_sse_error_partial_usage.go
- create mode 100644 relay/channel/claude/apifoo_sse_error_partial_usage_test.go
-
 diff --git a/relay/channel/claude/apifoo_sse_error_partial_usage.go b/relay/channel/claude/apifoo_sse_error_partial_usage.go
 new file mode 100644
-index 000000000..484cee4bc
+index 000000000..a2889c802
 --- /dev/null
 +++ b/relay/channel/claude/apifoo_sse_error_partial_usage.go
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,119 @@
 +package claude
 +
 +import (
@@ -100,6 +84,9 @@ index 000000000..484cee4bc
 +	code := "server_error"
 +	message := "upstream response stream failed"
 +	if apiErr != nil {
++		if t := strings.TrimSpace(string(apiErr.GetErrorCode())); t != "" {
++			code = t
++		}
 +		if masked := strings.TrimSpace(apiErr.MaskSensitiveError(common.UpstreamAddresses(c)...)); masked != "" {
 +			message = masked
 +		}
@@ -614,6 +601,3 @@ index 43f791c39..6b41e7573 100644
  			return nil, writeErr
  		}
  		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
--- 
-2.53.0
-

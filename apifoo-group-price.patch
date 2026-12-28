@@ -1,50 +1,3 @@
-From d5f8fb3dd72d86e92952caf137bbb9240a7152ad Mon Sep 17 00:00:00 2001
-From: apifoo <ops@api.foo>
-Date: Thu, 24 Dec 2026 00:47:12 +0800
-Subject: [PATCH] apifoo-group-price: atomic snapshot, ojson refs,
- PricedByGroupExpr, reset actual size, ratio-aware sort
-
----
- controller/apifoo_group_pricing_test.go       |  25 +++
- controller/pricing.go                         |  13 ++
- model/pricing.go                              |   2 +
- pkg/billingexpr/types.go                      |   2 +
- .../channel/openai/apifoo_image_size_test.go  |  73 +++++++
- relay/channel/openai/relay_image.go           |  66 +++++-
- relay/common/relay_info.go                    |  39 +++-
- relay/helper/apifoo_group_price.go            |  29 +++
- relay/helper/apifoo_group_price_test.go       | 127 +++++++++++
- relay/helper/apifoo_image_refs.go             | 119 ++++++++++
- relay/helper/apifoo_image_refs_test.go        | 172 +++++++++++++++
- relay/helper/billing_expr_request.go          |   2 +
- relay/helper/price.go                         |  19 +-
- relay/image_handler.go                        |   1 +
- service/apifoo_group_settle_test.go           | 203 ++++++++++++++++++
- service/apifoo_image_size_settle_test.go      | 143 ++++++++++++
- service/tiered_settle.go                      | 103 ++++++++-
- .../apifoo_group_billing_expr_test.go         | 121 +++++++++++
- setting/billing_setting/tiered_billing.go     | 176 ++++++++++++++-
- .../__tests__/apifoo-group-pricing.test.ts    | 165 ++++++++++++++
- .../pricing/components/cached-price-cell.tsx  |  12 +-
- .../pricing/components/model-card.tsx         |  18 +-
- .../pricing/components/model-details.tsx      |  69 ++++--
- .../pricing/components/model-price-cell.tsx   |  23 +-
- web/src/features/pricing/lib/dynamic-price.ts |  43 +++-
- web/src/features/pricing/lib/filters.ts       |  43 ++--
- .../features/pricing/lib/plugin-pricing.ts    |  12 ++
- web/src/features/pricing/types.ts             |   2 +
- 28 files changed, 1762 insertions(+), 60 deletions(-)
- create mode 100644 controller/apifoo_group_pricing_test.go
- create mode 100644 relay/channel/openai/apifoo_image_size_test.go
- create mode 100644 relay/helper/apifoo_group_price.go
- create mode 100644 relay/helper/apifoo_group_price_test.go
- create mode 100644 relay/helper/apifoo_image_refs.go
- create mode 100644 relay/helper/apifoo_image_refs_test.go
- create mode 100644 service/apifoo_group_settle_test.go
- create mode 100644 service/apifoo_image_size_settle_test.go
- create mode 100644 setting/billing_setting/apifoo_group_billing_expr_test.go
- create mode 100644 web/src/features/pricing/__tests__/apifoo-group-pricing.test.ts
-
 diff --git a/controller/apifoo_group_pricing_test.go b/controller/apifoo_group_pricing_test.go
 new file mode 100644
 index 000000000..aaa507510
@@ -556,10 +509,10 @@ index 000000000..0d6c7e636
 +}
 diff --git a/relay/helper/apifoo_image_refs.go b/relay/helper/apifoo_image_refs.go
 new file mode 100644
-index 000000000..a5f04cf40
+index 000000000..5679d02ea
 --- /dev/null
 +++ b/relay/helper/apifoo_image_refs.go
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,134 @@
 +package helper
 +
 +import (
@@ -609,6 +562,21 @@ index 000000000..a5f04cf40
 +		return 0
 +	}
 +	n := apifooCountImageField(request.Image) + apifooCountImageField(request.Images)
++	// [apifoo-group-price] 优先从已解析的 request.Extra 做大小写不敏感统计，
++	// 封堵表单/multipart 发往 /v1/images/generations 与 JSON 大小写键名（如 Image_Url）绕过，
++	// 同时消除对几十 MB 原始 JSON 请求体的 5 遍全量扫描。
++	if len(request.Extra) > 0 {
++		for k, raw := range request.Extra {
++			lk := strings.ToLower(strings.TrimSpace(k))
++			if lk == "image" || lk == "images" {
++				continue // 已在 request.Image / request.Images 计过
++			}
++			if apifooIsReferenceImageField(lk) {
++				n += apifooCountImageField(raw)
++			}
++		}
++		return n
++	}
 +	if rawBody, err := readIncomingBillingExprBody(c); err == nil && len(rawBody) > 0 {
 +		trimmed := bytes.TrimSpace(rawBody)
 +		if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
@@ -1288,10 +1256,14 @@ index 000000000..d1ec118c2
 +	}
 +}
 diff --git a/service/tiered_settle.go b/service/tiered_settle.go
-index b3d486fa8..5c650b339 100644
+index b3d486fa8..c86a3a59c 100644
 --- a/service/tiered_settle.go
 +++ b/service/tiered_settle.go
-@@ -9,6 +9,7 @@ import (
+@@ -6,9 +6,11 @@ import (
+ 	"github.com/QuantumNous/new-api/common"
+ 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+ 	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	relayconstant "github.com/QuantumNous/new-api/relay/constant"
  	"github.com/QuantumNous/new-api/relaykit/dto"
  	"github.com/QuantumNous/new-api/relaykit/relayconvert"
  	"github.com/QuantumNous/new-api/relaykit/types"
@@ -1299,7 +1271,7 @@ index b3d486fa8..5c650b339 100644
  	hosttypes "github.com/QuantumNous/new-api/types"
  	"github.com/gin-gonic/gin"
  )
-@@ -184,8 +185,12 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
+@@ -184,8 +186,12 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
  		return nil, nil
  	}
  
@@ -1313,7 +1285,7 @@ index b3d486fa8..5c650b339 100644
  		return snap, nil
  	}
  
-@@ -199,6 +204,75 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
+@@ -199,6 +205,75 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
  	return snap, nil
  }
  
@@ -1389,20 +1361,20 @@ index b3d486fa8..5c650b339 100644
  // PrepareTieredBillingForSelectedGroup refreshes routing-dependent billing
  // state before an upstream attempt. An existing session reserves any higher
  // estimate before sending. If the initial group was free and skipped
-@@ -256,6 +330,12 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
+@@ -256,6 +331,12 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
  	} else if snap.EstimatedImageCount != nil {
  		requestInput.ImageCount = snap.EstimatedImageCount
  	}
 +	// apifoo patch (G5): when upstream returns concrete WxH image dimensions,
 +	// override "size" on a settlement-only copy so size="auto" (and mixed batches)
 +	// settle by the actual largest output resolution without mutating the frozen body.
-+	if relayInfo.BillingImageActualSize != "" && snap.EstimatedImageCount != nil {
++	if relayInfo.BillingImageActualSize != "" && (snap.EstimatedImageCount != nil || relayInfo.RelayMode == relayconstant.RelayModeImagesGenerations || relayInfo.RelayMode == relayconstant.RelayModeImagesEdits) {
 +		requestInput.Body = apifooWithImageActualSize(requestInput.Body, relayInfo.BillingImageActualSize)
 +	}
  
  	tr, err := billingexpr.ComputeTieredQuotaWithRequest(snap, params, requestInput)
  	if err != nil {
-@@ -276,6 +356,27 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
+@@ -276,6 +357,32 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
  
  // A failed evaluation retains the reservation and its estimated billing unit.
  // Successful evaluations always use the actual branch, including zero prices.
@@ -1417,9 +1389,14 @@ index b3d486fa8..5c650b339 100644
 +		}
 +	}
 +	m["size"] = actualSize
-+	// 同步清空请求侧 resolution / image_size，防止客户端传 resolution="1K" 短路覆盖真实出图像素档位。
++	// 同步清空请求侧 resolution / image_size（含 parameters 子对象），防止客户端传 resolution="1K" 短路覆盖真实出图像素档位。
 +	delete(m, "resolution")
 +	delete(m, "image_size")
++	if pm, ok := m["parameters"].(map[string]any); ok {
++		delete(pm, "size")
++		delete(pm, "resolution")
++		delete(pm, "image_size")
++	}
 +	encoded, err := common.Marshal(m)
 +	if err != nil {
 +		return body
@@ -2474,6 +2451,3 @@ index fbb3f7164..a69b111c4 100644
    /** Task-plugin usage facts and their billing units. */
    billing_usage_schema?: BillingUsageSchema
    /** Display-only labeled usage vectors for pricing examples. */
--- 
-2.53.0
-

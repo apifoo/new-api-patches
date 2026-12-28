@@ -1,25 +1,9 @@
-From dd67054b5f206f9ede2552e08167ad670ff6e10d Mon Sep 17 00:00:00 2001
-From: apifoo <ops@api.foo>
-Date: Thu, 24 Dec 2026 00:55:56 +0800
-Subject: [PATCH] apifoo-reasoning-usage: preserve details on zero-prompt
- fallback, fold /v1/responses usage, redact comments
-
----
- .../channel/openai/apifoo_reasoning_usage.go  |  29 +++
- .../openai/apifoo_reasoning_usage_test.go     | 198 ++++++++++++++++++
- relay/channel/openai/relay-openai.go          |  12 +-
- relay/channel/openai/usage.go                 |   1 +
- service/responses_usage.go                    |  26 +++
- 5 files changed, 263 insertions(+), 3 deletions(-)
- create mode 100644 relay/channel/openai/apifoo_reasoning_usage.go
- create mode 100644 relay/channel/openai/apifoo_reasoning_usage_test.go
-
 diff --git a/relay/channel/openai/apifoo_reasoning_usage.go b/relay/channel/openai/apifoo_reasoning_usage.go
 new file mode 100644
-index 000000000..b7bcc22f3
+index 000000000..cfbfe4b8b
 --- /dev/null
 +++ b/relay/channel/openai/apifoo_reasoning_usage.go
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,40 @@
 +package openai
 +
 +import "github.com/QuantumNous/new-api/relaykit/dto"
@@ -38,15 +22,26 @@ index 000000000..b7bcc22f3
 +	if r <= 0 {
 +		return
 +	}
++	changed := false
 +	if usage.TotalTokens <= 0 {
 +		// 纯思考输出被截断且上游未返 total_tokens / completion_tokens=0 时，至少按 reasoning_tokens 计输出防零扣费。
 +		if usage.CompletionTokens == 0 {
 +			usage.CompletionTokens = r
++			changed = true
 +		}
-+		return
-+	}
-+	if usage.TotalTokens == usage.PromptTokens+usage.CompletionTokens+r {
++	} else if usage.TotalTokens == usage.PromptTokens+usage.CompletionTokens+r {
 +		usage.CompletionTokens += r
++		changed = true
++	}
++	if changed && usage.BillingUsage != nil && usage.BillingUsage.OpenAIUsage != nil {
++		bu := usage.BillingUsage.OpenAIUsage
++		bu.CompletionTokens = usage.CompletionTokens
++		if usage.OutputTokens > 0 {
++			bu.OutputTokens = usage.OutputTokens
++		}
++		if usage.TotalTokens > 0 {
++			bu.TotalTokens = usage.TotalTokens
++		}
 +	}
 +}
 diff --git a/relay/channel/openai/apifoo_reasoning_usage_test.go b/relay/channel/openai/apifoo_reasoning_usage_test.go
@@ -296,10 +291,10 @@ index cd43f5354..1851d1714 100644
  	switch info.ChannelType {
  	case constant.ChannelTypeDeepSeek:
 diff --git a/service/responses_usage.go b/service/responses_usage.go
-index 21f1944bc..cb670aab9 100644
+index 21f1944bc..6ccc2ff94 100644
 --- a/service/responses_usage.go
 +++ b/service/responses_usage.go
-@@ -164,9 +164,35 @@ func ApplyResponsesUsage(dst *dto.Usage, src *dto.Usage) {
+@@ -164,9 +164,42 @@ func ApplyResponsesUsage(dst *dto.Usage, src *dto.Usage) {
  		incoming.CompletionTokenDetails = *src.OutputTokensDetails
  	}
  	incoming.PromptCacheHitTokens = src.PromptCacheHitTokens
@@ -322,19 +317,23 @@ index 21f1944bc..cb670aab9 100644
 +	if r <= 0 {
 +		return
 +	}
++	changed := false
 +	if rawTotalTokens <= 0 {
 +		if usage.CompletionTokens == 0 {
 +			usage.CompletionTokens = r
 +			usage.OutputTokens = r
 +			usage.TotalTokens = usage.PromptTokens + r
++			changed = true
 +		}
-+		return
-+	}
-+	if usage.TotalTokens == usage.PromptTokens+usage.CompletionTokens+r {
++	} else if usage.TotalTokens == usage.PromptTokens+usage.CompletionTokens+r {
 +		usage.CompletionTokens += r
 +		usage.OutputTokens = usage.CompletionTokens
++		changed = true
++	}
++	if changed && usage.BillingUsage != nil && usage.BillingUsage.OpenAIUsage != nil {
++		bu := usage.BillingUsage.OpenAIUsage
++		bu.CompletionTokens = usage.CompletionTokens
++		bu.OutputTokens = usage.OutputTokens
++		bu.TotalTokens = usage.TotalTokens
 +	}
 +}
--- 
-2.53.0
-

@@ -1,26 +1,6 @@
-From 115de8c09dcce48c955cbe997a357caf49c3d90c Mon Sep 17 00:00:00 2001
-From: fengkuangyenan <fengkuangyenan@gmail.com>
-Date: Fri, 25 Dec 2026 19:13:52 +0800
-Subject: [PATCH] apifoo-async-image: raise image cap to 256MB (env
- configurable), streaming base64 decode, preserve failed final Gemini image
-
----
- controller/apifoo_async_gemini.go      | 1005 +++++++++++++++++++
- controller/apifoo_async_gemini_test.go |  570 +++++++++++
- controller/apifoo_async_image.go       | 1271 ++++++++++++++++++++++++
- controller/apifoo_async_image_test.go  |  830 ++++++++++++++++
- main.go                                |    9 +
- router/relay-router.go                 |   18 +
- router/task-plugin-protocol-router.go  |   20 +
- 7 files changed, 3723 insertions(+)
- create mode 100644 controller/apifoo_async_gemini.go
- create mode 100644 controller/apifoo_async_gemini_test.go
- create mode 100644 controller/apifoo_async_image.go
- create mode 100644 controller/apifoo_async_image_test.go
-
 diff --git a/controller/apifoo_async_gemini.go b/controller/apifoo_async_gemini.go
 new file mode 100644
-index 0000000..b4572a3
+index 000000000..b4572a3f8
 --- /dev/null
 +++ b/controller/apifoo_async_gemini.go
 @@ -0,0 +1,1005 @@
@@ -1031,7 +1011,7 @@ index 0000000..b4572a3
 +}
 diff --git a/controller/apifoo_async_gemini_test.go b/controller/apifoo_async_gemini_test.go
 new file mode 100644
-index 0000000..aff008c
+index 000000000..aff008c6d
 --- /dev/null
 +++ b/controller/apifoo_async_gemini_test.go
 @@ -0,0 +1,570 @@
@@ -1607,10 +1587,10 @@ index 0000000..aff008c
 +}
 diff --git a/controller/apifoo_async_image.go b/controller/apifoo_async_image.go
 new file mode 100644
-index 0000000..546ae1f
+index 000000000..438dd29ef
 --- /dev/null
 +++ b/controller/apifoo_async_image.go
-@@ -0,0 +1,1271 @@
+@@ -0,0 +1,1339 @@
 +package controller
 +
 +// apifoo async image tasks (api.foo patch apifoo-async-image).
@@ -1623,8 +1603,7 @@ index 0000000..546ae1f
 +// generated images are stored on local disk and served from
 +// GET /v1/images/files/<name>; GET /v1/images/tasks/<id> reports the task.
 +//
-+// The request and response shapes follow the Sub2API async image API so that a
-+// client written for one works with the other.
++// OpenAI-compatible asynchronous image task API endpoints.
 +//
 +// Switches (environment):
 +//   APIFOO_ASYNC_IMAGE=true                  enable (off = submit answers 404)
@@ -1742,6 +1721,7 @@ index 0000000..546ae1f
 +// client what it paid for.
 +type apifooAsyncImageTask struct {
 +	mu         sync.Mutex
++	saveMu     sync.Mutex
 +	rec        *apifooAsyncImageRecord
 +	done       bool
 +	billed     json.RawMessage
@@ -2159,6 +2139,11 @@ index 0000000..546ae1f
 +	// Use context.WithoutCancel(execCtx) so an already-billed response still gets
 +	// its own 2-minute download timeout even if execCtx is near expiry or canceled.
 +	result, firstURL, err := apifooAsyncImageStoreImages(context.WithoutCancel(execCtx), rec.ID, body, publicBase)
++	// [apifoo-async-image] 存图完成后立即释放原响应大对象与 Recorder 缓冲，避免高并发 4K/8K 驻留内存。
++	task.mu.Lock()
++	task.billed = nil
++	task.mu.Unlock()
++	recorder.Body.Reset()
 +	if err != nil {
 +		// The relay has already billed the request; hand back what the
 +		// synchronous call would have returned rather than failing the task,
@@ -2183,6 +2168,7 @@ index 0000000..546ae1f
 +		case <-stop:
 +			return
 +		case <-ticker.C:
++			var recSnap *apifooAsyncImageRecord
 +			task.mu.Lock()
 +			if !task.done && task.rec.Status == apifooAsyncImageStatusProcessing &&
 +				apifooAsyncImageNow().UTC().Unix()-task.rec.CreatedAt > int64(apifooAsyncImageMaxLife/time.Second) {
@@ -2194,11 +2180,22 @@ index 0000000..546ae1f
 +				}
 +			} else if !task.done && task.rec.Status == apifooAsyncImageStatusProcessing {
 +				task.rec.HeartbeatAt = apifooAsyncImageNow().UTC().Unix()
-+				if err := apifooAsyncImageStoreSave(task.rec); err != nil {
-+					common.SysLog(fmt.Sprintf("apifoo async image: task %s: heartbeat save failed: %v", task.rec.ID, err))
-+				}
++				copied := *task.rec
++				recSnap = &copied
 +			}
 +			task.mu.Unlock()
++			if recSnap != nil {
++				task.saveMu.Lock()
++				task.mu.Lock()
++				stillActive := !task.done && task.rec.Status == apifooAsyncImageStatusProcessing
++				task.mu.Unlock()
++				if stillActive {
++					if err := apifooAsyncImageStoreSave(recSnap); err != nil {
++						common.SysLog(fmt.Sprintf("apifoo async image: task %s: heartbeat save failed: %v", recSnap.ID, err))
++					}
++				}
++				task.saveMu.Unlock()
++			}
 +		}
 +	}
 +}
@@ -2221,6 +2218,10 @@ index 0000000..546ae1f
 +	rec.ExpiresAt = now.Add(apifooAsyncImageTTL).Unix()
 +	task.done = true
 +	task.mu.Unlock()
++	// Serialize final Redis save against in-flight heartbeat saves so a late
++	// heartbeat can never overwrite a completed record.
++	task.saveMu.Lock()
++	defer task.saveMu.Unlock()
 +	// Once done nothing else writes the record (heartbeat and shutdown skip done
 +	// tasks), so it is saved outside the lock. A lost final save would leave the
 +	// record "processing" and polls would report a billed task as failed, so retry.
@@ -2438,16 +2439,49 @@ index 0000000..546ae1f
 +// ApifooAsyncImageShutdownWait is the default wait passed by main.
 +func ApifooAsyncImageShutdownWait() time.Duration { return apifooAsyncImageShutdownWait }
 +
++func apifooAsyncImageRedactBytes(b []byte) []byte {
++	kws := apifooErrRedactList()
++	if len(kws) == 0 || len(b) == 0 {
++		return b
++	}
++	s := string(b)
++	low := strings.ToLower(s)
++	changed := false
++	for _, kw := range kws {
++		if kw != "" && strings.Contains(low, kw) {
++			changed = true
++			break
++		}
++	}
++	if !changed {
++		return b
++	}
++	// 用安全占位替换命中的敏感关键词（不区分大小写）
++	for _, kw := range kws {
++		if kw == "" {
++			continue
++		}
++		for {
++			idx := strings.Index(strings.ToLower(s), kw)
++			if idx < 0 {
++				break
++			}
++			s = s[:idx] + "[redacted]" + s[idx+len(kw):]
++		}
++	}
++	return []byte(s)
++}
++
 +func apifooAsyncImageExtractError(body []byte) json.RawMessage {
 +	if json.Valid(body) {
 +		var envelope struct {
 +			Error json.RawMessage `json:"error"`
 +		}
 +		if json.Unmarshal(body, &envelope) == nil && len(envelope.Error) > 0 && json.Valid(envelope.Error) {
-+			return envelope.Error
++			return json.RawMessage(apifooAsyncImageRedactBytes(envelope.Error))
 +		}
 +		if len(body) > 0 {
-+			return json.RawMessage(body)
++			return json.RawMessage(apifooAsyncImageRedactBytes(body))
 +		}
 +	}
 +	return apifooAsyncImageErrorJSON("api_error", "image generation failed")
@@ -2510,7 +2544,7 @@ index 0000000..546ae1f
 +	}
 +	if len(items) == 0 {
 +		if streamErr != nil && json.Valid(streamErr) {
-+			return nil, streamErr
++			return nil, json.RawMessage(apifooAsyncImageRedactBytes(streamErr))
 +		}
 +		return nil, apifooAsyncImageErrorJSON("api_error", "the image stream ended without a completed image")
 +	}
@@ -2532,7 +2566,16 @@ index 0000000..546ae1f
 +// the task directory and points data[i].url at it (b64_json is dropped).
 +// Supports both standard array {"data":[...]} and single-object {"data":{...}}.
 +// An image that cannot be fetched keeps its original url.
++// 限制同时进入存图解码/落盘的并发数，防止多路 8K 无损 PNG 瞬间撑爆内存。
++var apifooAsyncImageStoreSem = make(chan struct{}, 6)
++
 +func apifooAsyncImageStoreImages(ctx context.Context, id string, body []byte, publicBase string) (json.RawMessage, string, error) {
++	select {
++	case apifooAsyncImageStoreSem <- struct{}{}:
++		defer func() { <-apifooAsyncImageStoreSem }()
++	case <-ctx.Done():
++		return nil, "", ctx.Err()
++	}
 +	var envelope map[string]json.RawMessage
 +	if err := json.Unmarshal(body, &envelope); err != nil {
 +		return nil, "", err
@@ -2564,8 +2607,13 @@ index 0000000..546ae1f
 +		if err != nil {
 +			if raw, ok := item["url"]; ok {
 +				var original string
-+				if json.Unmarshal(raw, &original) == nil && firstURL == "" {
-+					firstURL = original
++				if json.Unmarshal(raw, &original) == nil {
++					if len(apifooAsyncImageRedactBytes([]byte(original))) != len(original) {
++						// 命中敏感上游关键词时绝不对外透传原链接
++						item["url"] = json.RawMessage(`""`)
++					} else if firstURL == "" {
++						firstURL = original
++					}
 +				}
 +			}
 +			common.SysLog(fmt.Sprintf("apifoo async image: task %s image %d not stored: %v", id, i, err))
@@ -2884,7 +2932,7 @@ index 0000000..546ae1f
 +}
 diff --git a/controller/apifoo_async_image_test.go b/controller/apifoo_async_image_test.go
 new file mode 100644
-index 0000000..d3ef4b7
+index 000000000..d3ef4b707
 --- /dev/null
 +++ b/controller/apifoo_async_image_test.go
 @@ -0,0 +1,830 @@
@@ -3719,13 +3767,13 @@ index 0000000..d3ef4b7
 +	}
 +}
 diff --git a/main.go b/main.go
-index 427cfb2..eb07904 100644
+index bf26d2d3e..70a5ce9f4 100644
 --- a/main.go
 +++ b/main.go
-@@ -256,6 +256,14 @@ func main() {
- 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
- 	sig := <-quit
+@@ -259,6 +259,14 @@ func main() {
  	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
+ 	// [apifoo-drain] 通知正在续读的流进入关机宽限收尾（最多 25s），避免拖到 Docker 65s 强杀。
+ 	helper.NotifyShutdown()
 +	// apifoo async image: background image tasks get a few seconds (inside
 +	// docker's 10-second stop grace) to finish; the rest are recorded as
 +	// failed. Returns at once when none is running.
@@ -3737,7 +3785,7 @@ index 427cfb2..eb07904 100644
  
  	// SSE streams may run for minutes; give them time to finish before forced exit
  	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
-@@ -266,6 +274,7 @@ func main() {
+@@ -269,6 +277,7 @@ func main() {
  	} else if err := controller.WaitForAccountEmails(ctx); err != nil {
  		common.SysError(common.LogText("Timed out waiting for account emails during shutdown"))
  	}
@@ -3745,8 +3793,42 @@ index 427cfb2..eb07904 100644
  	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
  	if common.DataExportEnabled {
  		model.SaveQuotaDataCache()
+diff --git a/relay/channel/api_request.go b/relay/channel/api_request.go
+index 0780e51ec..a1b694840 100644
+--- a/relay/channel/api_request.go
++++ b/relay/channel/api_request.go
+@@ -380,7 +380,13 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
+ 		return nil, fmt.Errorf("get request url failed: %w", err)
+ 	}
+ 	logger.LogDebug(c, "fullRequestURL: %s", common.SanitizeURLForLog(fullRequestURL))
+-	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
++	var req *http.Request
++	// [apifoo-async-image] 异步生图请求绑定执行上下文，确保关机取消与 30 分钟超时能中断真实上游请求并触发自动退费。
++	if c != nil && c.Request != nil && c.GetBool("apifoo_async_image") {
++		req, err = http.NewRequestWithContext(c.Request.Context(), c.Request.Method, fullRequestURL, requestBody)
++	} else {
++		req, err = http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
++	}
+ 	if err != nil {
+ 		return nil, fmt.Errorf("new request failed: %w", err)
+ 	}
+@@ -411,7 +417,13 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
+ 		return nil, fmt.Errorf("get request url failed: %w", err)
+ 	}
+ 	logger.LogDebug(c, "fullRequestURL: %s", common.SanitizeURLForLog(fullRequestURL))
+-	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
++	var req *http.Request
++	// [apifoo-async-image] 异步生图表单请求同样绑定执行上下文，保障关机退费与超时生效。
++	if c != nil && c.Request != nil && c.GetBool("apifoo_async_image") {
++		req, err = http.NewRequestWithContext(c.Request.Context(), c.Request.Method, fullRequestURL, requestBody)
++	} else {
++		req, err = http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
++	}
+ 	if err != nil {
+ 		return nil, fmt.Errorf("new request failed: %w", err)
+ 	}
 diff --git a/router/relay-router.go b/router/relay-router.go
-index ea907ac..b06c42b 100644
+index ea907aceb..b06c42b36 100644
 --- a/router/relay-router.go
 +++ b/router/relay-router.go
 @@ -17,6 +17,18 @@ func SetRelayRouter(router *gin.Engine) {
@@ -3789,7 +3871,7 @@ index ea907ac..b06c42b 100644
  		})
  	}
 diff --git a/router/task-plugin-protocol-router.go b/router/task-plugin-protocol-router.go
-index 1b183b7..d766ecf 100644
+index 1b183b702..d766ecf46 100644
 --- a/router/task-plugin-protocol-router.go
 +++ b/router/task-plugin-protocol-router.go
 @@ -24,6 +24,26 @@ func SetTaskPluginProtocolRouter(router *gin.Engine) {
@@ -3819,6 +3901,3 @@ index 1b183b7..d766ecf 100644
  func taskPluginProtocolHandlers(protocol, operation string) ([]gin.HandlerFunc, error) {
  	switch protocol + "." + operation {
  	case "openai_responses.create":
--- 
-2.53.0
-
