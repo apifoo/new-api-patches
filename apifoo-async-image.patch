@@ -1,9 +1,9 @@
 diff --git a/controller/apifoo_async_gemini.go b/controller/apifoo_async_gemini.go
 new file mode 100644
-index 000000000..b4572a3f8
+index 000000000..1dbe00760
 --- /dev/null
 +++ b/controller/apifoo_async_gemini.go
-@@ -0,0 +1,1005 @@
+@@ -0,0 +1,1002 @@
 +package controller
 +
 +import (
@@ -719,9 +719,6 @@ index 000000000..b4572a3f8
 +		return nil, nil, err
 +	}
 +	dir := apifooAsyncImageDir()
-+	if err := os.MkdirAll(dir, 0o750); err != nil {
-+		return nil, nil, err
-+	}
 +
 +	var outputs []apifooGeminiOutput
 +	var thoughtOutputs []apifooGeminiOutput
@@ -823,12 +820,12 @@ index 000000000..b4572a3f8
 +			}
 +			name := fmt.Sprintf("%s-%d.%s", id, imgIdx, ext)
 +			imgIdx++
-+			if err := os.WriteFile(filepath.Join(dir, name), imgBytes, 0o640); err != nil {
-+				skipPart("write image file: " + err.Error())
++			detectedMIME := http.DetectContentType(imgBytes)
++			publicURL, err := apifooAsyncSaveAsset(context.Background(), dir, name, detectedMIME, imgBytes, mediaBase)
++			if err != nil {
++				skipPart("store image file: " + err.Error())
 +				continue
 +			}
-+			publicURL := mediaBase + "/" + name
-+			detectedMIME := http.DetectContentType(imgBytes)
 +			fileDataRaw, err := json.Marshal(map[string]string{
 +				"mimeType": detectedMIME,
 +				"fileUri":  publicURL,
@@ -1587,10 +1584,10 @@ index 000000000..aff008c6d
 +}
 diff --git a/controller/apifoo_async_image.go b/controller/apifoo_async_image.go
 new file mode 100644
-index 000000000..438dd29ef
+index 000000000..a0fedd869
 --- /dev/null
 +++ b/controller/apifoo_async_image.go
-@@ -0,0 +1,1339 @@
+@@ -0,0 +1,1336 @@
 +package controller
 +
 +// apifoo async image tasks (api.foo patch apifoo-async-image).
@@ -2598,9 +2595,6 @@ index 000000000..438dd29ef
 +		}
 +	}
 +	dir := apifooAsyncImageDir()
-+	if err := os.MkdirAll(dir, 0o750); err != nil {
-+		return nil, "", err
-+	}
 +	firstURL := ""
 +	for i, item := range items {
 +		data, ext, err := apifooAsyncImageFetch(ctx, item)
@@ -2620,10 +2614,10 @@ index 000000000..438dd29ef
 +			continue
 +		}
 +		name := fmt.Sprintf("%s-%d.%s", id, i, ext)
-+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o640); err != nil {
++		publicURL, err := apifooAsyncSaveAsset(ctx, dir, name, http.DetectContentType(data), data, publicBase)
++		if err != nil {
 +			return nil, "", err
 +		}
-+		publicURL := publicBase + "/" + name
 +		encoded, _ := json.Marshal(publicURL)
 +		item["url"] = encoded
 +		delete(item, "b64_json")
@@ -3764,6 +3758,801 @@ index 000000000..d3ef4b707
 +	}
 +	if _, err := os.Stat(parentFile); err != nil {
 +		t.Fatalf("parent FileSource should not be cleaned by background task: %v", err)
++	}
++}
+diff --git a/controller/apifoo_async_r2.go b/controller/apifoo_async_r2.go
+new file mode 100644
+index 000000000..6e296ebea
+--- /dev/null
++++ b/controller/apifoo_async_r2.go
+@@ -0,0 +1,408 @@
++package controller
++
++import (
++	"bytes"
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++)
++
++// apifoo async r2 object storage (api.foo patch apifoo-async-image):
++// Optional S3/Cloudflare R2 storage backend for asynchronous image results
++// (both /v1/images/*/async and /v1beta/models/{model}:asyncGenerateContent).
++// Uses Go standard library AWS SigV4 (zero external dependencies) to upload
++// generated images via path-style PUT and return either a custom public URL
++// or a 24-hour presigned GET URL. When disabled (default) or when fallback is
++// enabled and R2 is temporarily unreachable, falls back cleanly to local disk.
++//
++// Env vars:
++//   APIFOO_ASYNC_R2_ENABLED=true          enable R2 uploads (default false)
++//   APIFOO_ASYNC_R2_ENDPOINT              e.g. https://<account>.r2.cloudflarestorage.com
++//   APIFOO_ASYNC_R2_BUCKET                e.g. apifoo-async-images
++//   APIFOO_ASYNC_R2_ACCESS_KEY_ID         R2 S3 access key ID (bucket-scoped)
++//   APIFOO_ASYNC_R2_SECRET_ACCESS_KEY     R2 S3 secret access key
++//   APIFOO_ASYNC_R2_REGION                signing region (default "auto")
++//   APIFOO_ASYNC_R2_PREFIX                object key prefix (default "image-tasks/")
++//   APIFOO_ASYNC_R2_PUBLIC_BASE_URL       optional public domain prefix; empty = presigned GET URL
++//   APIFOO_ASYNC_R2_PRESIGN_HOURS         presigned URL TTL in hours (default 24, range 1..168)
++//   APIFOO_ASYNC_R2_FALLBACK_LOCAL        fall back to local disk if R2 fails (default true)
++
++const (
++	apifooAsyncR2DefaultRegion       = "auto"
++	apifooAsyncR2DefaultPrefix       = "image-tasks/"
++	apifooAsyncR2DefaultPresignHours = 24
++	apifooAsyncR2MaxPresignHours     = 168
++	apifooAsyncR2UploadAttempts      = 3
++)
++
++type apifooAsyncR2Config struct {
++	Enabled         bool
++	Endpoint        string
++	Bucket          string
++	AccessKeyID     string
++	SecretAccessKey string
++	Region          string
++	Prefix          string
++	PublicBaseURL   string
++	PresignTTL      time.Duration
++	FallbackLocal   bool
++}
++
++var (
++	apifooAsyncR2HTTP = &http.Client{
++		Timeout: 180 * time.Second,
++		Transport: &http.Transport{
++			Proxy: http.ProxyFromEnvironment,
++			DialContext: (&net.Dialer{
++				Timeout:   15 * time.Second,
++				KeepAlive: 30 * time.Second,
++			}).DialContext,
++			TLSHandshakeTimeout:   15 * time.Second,
++			ResponseHeaderTimeout: 60 * time.Second,
++			IdleConnTimeout:       90 * time.Second,
++			MaxIdleConns:          32,
++			MaxIdleConnsPerHost:   16,
++			DisableCompression:    true,
++		},
++		CheckRedirect: func(*http.Request, []*http.Request) error {
++			return http.ErrUseLastResponse
++		},
++	}
++	apifooAsyncR2Now          = time.Now
++	apifooAsyncR2RetryBackoff = 500 * time.Millisecond
++	apifooAsyncR2UploadSem    = make(chan struct{}, 6)
++)
++
++func apifooAsyncR2LoadConfig() apifooAsyncR2Config {
++	enabledRaw := strings.TrimSpace(os.Getenv("APIFOO_ASYNC_R2_ENABLED"))
++	enabled := strings.EqualFold(enabledRaw, "true") || enabledRaw == "1" || strings.EqualFold(enabledRaw, "yes")
++	region := strings.TrimSpace(os.Getenv("APIFOO_ASYNC_R2_REGION"))
++	if region == "" {
++		region = apifooAsyncR2DefaultRegion
++	}
++	prefix := strings.TrimSpace(os.Getenv("APIFOO_ASYNC_R2_PREFIX"))
++	if prefix == "" {
++		prefix = apifooAsyncR2DefaultPrefix
++	}
++	prefix = strings.TrimLeft(prefix, "/")
++	if prefix != "" && !strings.HasSuffix(prefix, "/") {
++		prefix += "/"
++	}
++	hours := apifooAsyncR2DefaultPresignHours
++	if raw := strings.TrimSpace(os.Getenv("APIFOO_ASYNC_R2_PRESIGN_HOURS")); raw != "" {
++		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
++			if n > apifooAsyncR2MaxPresignHours {
++				n = apifooAsyncR2MaxPresignHours
++			}
++			hours = n
++		}
++	}
++	fallbackLocal := true
++	if raw := strings.TrimSpace(os.Getenv("APIFOO_ASYNC_R2_FALLBACK_LOCAL")); raw != "" {
++		if strings.EqualFold(raw, "false") || raw == "0" || strings.EqualFold(raw, "no") {
++			fallbackLocal = false
++		}
++	}
++	return apifooAsyncR2Config{
++		Enabled:         enabled,
++		Endpoint:        strings.TrimRight(strings.TrimSpace(os.Getenv("APIFOO_ASYNC_R2_ENDPOINT")), "/"),
++		Bucket:          strings.Trim(strings.TrimSpace(os.Getenv("APIFOO_ASYNC_R2_BUCKET")), "/"),
++		AccessKeyID:     strings.TrimSpace(os.Getenv("APIFOO_ASYNC_R2_ACCESS_KEY_ID")),
++		SecretAccessKey: strings.TrimSpace(os.Getenv("APIFOO_ASYNC_R2_SECRET_ACCESS_KEY")),
++		Region:          region,
++		Prefix:          prefix,
++		PublicBaseURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("APIFOO_ASYNC_R2_PUBLIC_BASE_URL")), "/"),
++		PresignTTL:      time.Duration(hours) * time.Hour,
++		FallbackLocal:   fallbackLocal,
++	}
++}
++
++func (c apifooAsyncR2Config) valid() error {
++	if c.Endpoint == "" {
++		return errors.New("APIFOO_ASYNC_R2_ENDPOINT is empty")
++	}
++	u, err := url.Parse(c.Endpoint)
++	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
++		return errors.New("APIFOO_ASYNC_R2_ENDPOINT must be a valid http(s) URL")
++	}
++	if c.Bucket == "" {
++		return errors.New("APIFOO_ASYNC_R2_BUCKET is empty")
++	}
++	if c.AccessKeyID == "" || c.SecretAccessKey == "" {
++		return errors.New("APIFOO_ASYNC_R2_ACCESS_KEY_ID or SECRET_ACCESS_KEY is empty")
++	}
++	return nil
++}
++
++// apifooAsyncSaveAsset stores an async image either in Cloudflare R2 (when
++// APIFOO_ASYNC_R2_ENABLED=true) or on local disk under dir, returning the
++// client-facing download URL.
++func apifooAsyncSaveAsset(ctx context.Context, dir, name, contentType string, data []byte, localBase string) (string, error) {
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	cfg := apifooAsyncR2LoadConfig()
++	if cfg.Enabled {
++		if err := cfg.valid(); err != nil {
++			common.SysLog(fmt.Sprintf("apifoo async r2: invalid config (%v), fallback_local=%v", err, cfg.FallbackLocal))
++			if !cfg.FallbackLocal {
++				return "", fmt.Errorf("r2 config invalid: %w", err)
++			}
++		} else {
++			key := cfg.Prefix + strings.TrimLeft(name, "/")
++			uploadCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
++			publicURL, err := apifooAsyncR2UploadAndURL(uploadCtx, cfg, key, contentType, data)
++			cancel()
++			if err == nil {
++				return publicURL, nil
++			}
++			common.SysLog(fmt.Sprintf("apifoo async r2: upload %s (%d bytes) failed (%v), fallback_local=%v", key, len(data), err, cfg.FallbackLocal))
++			if !cfg.FallbackLocal {
++				return "", err
++			}
++		}
++	}
++	if err := os.MkdirAll(dir, 0o750); err != nil {
++		return "", err
++	}
++	if err := os.WriteFile(filepath.Join(dir, name), data, 0o640); err != nil {
++		return "", err
++	}
++	return strings.TrimRight(localBase, "/") + "/" + name, nil
++}
++
++func apifooAsyncR2UploadAndURL(ctx context.Context, cfg apifooAsyncR2Config, key, contentType string, data []byte) (string, error) {
++	select {
++	case apifooAsyncR2UploadSem <- struct{}{}:
++		defer func() { <-apifooAsyncR2UploadSem }()
++	case <-ctx.Done():
++		return "", ctx.Err()
++	}
++	if contentType == "" {
++		contentType = "application/octet-stream"
++	}
++	var lastErr error
++	backoff := apifooAsyncR2RetryBackoff
++	for attempt := 1; attempt <= apifooAsyncR2UploadAttempts; attempt++ {
++		retryable, err := apifooAsyncR2PutOnce(ctx, cfg, key, contentType, data)
++		if err == nil {
++			if cfg.PublicBaseURL != "" {
++				return cfg.PublicBaseURL + "/" + apifooS3EncodePath(key), nil
++			}
++			return apifooAsyncR2PresignGet(cfg, key, apifooAsyncR2Now().UTC())
++		}
++		lastErr = err
++		if !retryable || attempt == apifooAsyncR2UploadAttempts {
++			break
++		}
++		timer := time.NewTimer(backoff)
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++			return "", ctx.Err()
++		case <-timer.C:
++		}
++		backoff *= 3
++	}
++	return "", lastErr
++}
++
++func apifooAsyncR2PutOnce(ctx context.Context, cfg apifooAsyncR2Config, key, contentType string, data []byte) (bool, error) {
++	u, err := url.Parse(cfg.Endpoint)
++	if err != nil {
++		return false, err
++	}
++	canonicalURI := apifooS3CanonicalPath(u.Path, cfg.Bucket, key)
++	host := apifooS3CanonicalHost(u)
++	now := apifooAsyncR2Now().UTC()
++	amzDate := now.Format("20060102T150405Z")
++	dateStamp := now.Format("20060102")
++	payloadSum := sha256.Sum256(data)
++	payloadHash := hex.EncodeToString(payloadSum[:])
++
++	canonicalHeaders := fmt.Sprintf(
++		"content-type:%s\nhost:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n",
++		contentType, host, payloadHash, amzDate,
++	)
++	signedHeaders := "content-type;host;x-amz-content-sha256;x-amz-date"
++	canonicalReq := strings.Join([]string{
++		http.MethodPut,
++		canonicalURI,
++		"",
++		canonicalHeaders,
++		signedHeaders,
++		payloadHash,
++	}, "\n")
++
++	credScope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, cfg.Region)
++	reqHash := sha256.Sum256([]byte(canonicalReq))
++	stringToSign := strings.Join([]string{
++		"AWS4-HMAC-SHA256",
++		amzDate,
++		credScope,
++		hex.EncodeToString(reqHash[:]),
++	}, "\n")
++	sigKey := apifooAWSV4SigningKey(cfg.SecretAccessKey, dateStamp, cfg.Region, "s3")
++	signature := hex.EncodeToString(apifooHMACSHA256(sigKey, []byte(stringToSign)))
++	authHeader := fmt.Sprintf(
++		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
++		cfg.AccessKeyID, credScope, signedHeaders, signature,
++	)
++
++	targetURL := fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, canonicalURI)
++	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, bytes.NewReader(data))
++	if err != nil {
++		return false, err
++	}
++	req.ContentLength = int64(len(data))
++	req.Header.Set("Content-Type", contentType)
++	req.Header.Set("Cache-Control", "private, max-age=86400")
++	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
++	req.Header.Set("X-Amz-Date", amzDate)
++	req.Header.Set("Authorization", authHeader)
++
++	resp, err := apifooAsyncR2HTTP.Do(req)
++	if err != nil {
++		return true, err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
++		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
++		return false, nil
++	}
++	errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
++	msg := strings.TrimSpace(string(errSnippet))
++	retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
++	return retryable, fmt.Errorf("r2 PUT HTTP %d: %s", resp.StatusCode, msg)
++}
++
++func apifooAsyncR2PresignGet(cfg apifooAsyncR2Config, key string, now time.Time) (string, error) {
++	u, err := url.Parse(cfg.Endpoint)
++	if err != nil {
++		return "", err
++	}
++	canonicalURI := apifooS3CanonicalPath(u.Path, cfg.Bucket, key)
++	host := apifooS3CanonicalHost(u)
++	amzDate := now.UTC().Format("20060102T150405Z")
++	dateStamp := now.UTC().Format("20060102")
++	credScope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, cfg.Region)
++	expiresSec := int64(cfg.PresignTTL.Seconds())
++	if expiresSec < 60 {
++		expiresSec = 60
++	}
++
++	params := map[string]string{
++		"X-Amz-Algorithm":     "AWS4-HMAC-SHA256",
++		"X-Amz-Credential":    cfg.AccessKeyID + "/" + credScope,
++		"X-Amz-Date":          amzDate,
++		"X-Amz-Expires":       strconv.FormatInt(expiresSec, 10),
++		"X-Amz-SignedHeaders": "host",
++	}
++	keys := make([]string, 0, len(params))
++	for k := range params {
++		keys = append(keys, k)
++	}
++	sort.Strings(keys)
++	qParts := make([]string, 0, len(keys))
++	for _, k := range keys {
++		qParts = append(qParts, apifooAWSEncodeComponent(k)+"="+apifooAWSEncodeComponent(params[k]))
++	}
++	canonicalQuery := strings.Join(qParts, "&")
++
++	canonicalHeaders := fmt.Sprintf("host:%s\n", host)
++	canonicalReq := strings.Join([]string{
++		http.MethodGet,
++		canonicalURI,
++		canonicalQuery,
++		canonicalHeaders,
++		"host",
++		"UNSIGNED-PAYLOAD",
++	}, "\n")
++
++	reqHash := sha256.Sum256([]byte(canonicalReq))
++	stringToSign := strings.Join([]string{
++		"AWS4-HMAC-SHA256",
++		amzDate,
++		credScope,
++		hex.EncodeToString(reqHash[:]),
++	}, "\n")
++	sigKey := apifooAWSV4SigningKey(cfg.SecretAccessKey, dateStamp, cfg.Region, "s3")
++	signature := hex.EncodeToString(apifooHMACSHA256(sigKey, []byte(stringToSign)))
++
++	return fmt.Sprintf("%s://%s%s?%s&X-Amz-Signature=%s", u.Scheme, u.Host, canonicalURI, canonicalQuery, signature), nil
++}
++
++func apifooS3CanonicalHost(u *url.URL) string {
++	host := u.Host
++	if u.Scheme == "https" && strings.HasSuffix(host, ":443") {
++		return strings.TrimSuffix(host, ":443")
++	}
++	if u.Scheme == "http" && strings.HasSuffix(host, ":80") {
++		return strings.TrimSuffix(host, ":80")
++	}
++	return host
++}
++
++func apifooS3CanonicalPath(endpointPath, bucket, key string) string {
++	var segs []string
++	for _, part := range []string{endpointPath, bucket, key} {
++		for _, s := range strings.Split(part, "/") {
++			if s != "" {
++				segs = append(segs, apifooAWSEncodeComponent(s))
++			}
++		}
++	}
++	return "/" + strings.Join(segs, "/")
++}
++
++func apifooS3EncodePath(key string) string {
++	parts := strings.Split(strings.TrimLeft(key, "/"), "/")
++	for i, p := range parts {
++		parts[i] = apifooAWSEncodeComponent(p)
++	}
++	return strings.Join(parts, "/")
++}
++
++// apifooAWSEncodeComponent encodes a single URI component per AWS SigV4 (RFC 3986 unreserved).
++func apifooAWSEncodeComponent(s string) string {
++	var b strings.Builder
++	b.Grow(len(s) + 8)
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
++			c == '-' || c == '_' || c == '.' || c == '~' {
++			b.WriteByte(c)
++		} else {
++			fmt.Fprintf(&b, "%%%02X", c)
++		}
++	}
++	return b.String()
++}
++
++func apifooHMACSHA256(key, data []byte) []byte {
++	mac := hmac.New(sha256.New, key)
++	mac.Write(data)
++	return mac.Sum(nil)
++}
++
++func apifooAWSV4SigningKey(secret, dateStamp, region, service string) []byte {
++	kDate := apifooHMACSHA256([]byte("AWS4"+secret), []byte(dateStamp))
++	kRegion := apifooHMACSHA256(kDate, []byte(region))
++	kService := apifooHMACSHA256(kRegion, []byte(service))
++	return apifooHMACSHA256(kService, []byte("aws4_request"))
++}
+diff --git a/controller/apifoo_async_r2_test.go b/controller/apifoo_async_r2_test.go
+new file mode 100644
+index 000000000..61697159c
+--- /dev/null
++++ b/controller/apifoo_async_r2_test.go
+@@ -0,0 +1,375 @@
++package controller
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type mockR2Server struct {
++	srv         *httptest.Server
++	mu          sync.Mutex
++	objects     map[string][]byte
++	ctypes      map[string]string
++	putCalls    atomic.Int32
++	failPuts    atomic.Int32
++	failStatus  int
++	accessKey   string
++	secretKey   string
++	region      string
++	lastAuthHdr string
++}
++
++func newMockR2Server(t *testing.T, accessKey, secretKey, region string) *mockR2Server {
++	t.Helper()
++	m := &mockR2Server{
++		objects:    map[string][]byte{},
++		ctypes:     map[string]string{},
++		failStatus: http.StatusServiceUnavailable,
++		accessKey:  accessKey,
++		secretKey:  secretKey,
++		region:     region,
++	}
++	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.Method {
++		case http.MethodPut:
++			n := m.putCalls.Add(1)
++			if int(n) <= int(m.failPuts.Load()) {
++				w.WriteHeader(m.failStatus)
++				_, _ = w.Write([]byte("simulated r2 error"))
++				return
++			}
++			body, err := io.ReadAll(r.Body)
++			if err != nil {
++				w.WriteHeader(http.StatusInternalServerError)
++				return
++			}
++			sum := sha256.Sum256(body)
++			gotHash := hex.EncodeToString(sum[:])
++			if r.Header.Get("X-Amz-Content-Sha256") != gotHash {
++				w.WriteHeader(http.StatusBadRequest)
++				_, _ = w.Write([]byte("bad content sha256"))
++				return
++			}
++			amzDate := r.Header.Get("X-Amz-Date")
++			if len(amzDate) < 8 {
++				w.WriteHeader(http.StatusForbidden)
++				_, _ = w.Write([]byte("missing date"))
++				return
++			}
++			dateStamp := amzDate[:8]
++			canonicalHeaders := "content-type:" + r.Header.Get("Content-Type") + "\n" +
++				"host:" + r.Host + "\n" +
++				"x-amz-content-sha256:" + gotHash + "\n" +
++				"x-amz-date:" + amzDate + "\n"
++			signedHeaders := "content-type;host;x-amz-content-sha256;x-amz-date"
++			canonicalReq := strings.Join([]string{
++				http.MethodPut,
++				r.URL.EscapedPath(),
++				"",
++				canonicalHeaders,
++				signedHeaders,
++				gotHash,
++			}, "\n")
++			credScope := dateStamp + "/" + m.region + "/s3/aws4_request"
++			reqHash := sha256.Sum256([]byte(canonicalReq))
++			sts := strings.Join([]string{
++				"AWS4-HMAC-SHA256",
++				amzDate,
++				credScope,
++				hex.EncodeToString(reqHash[:]),
++			}, "\n")
++			wantSig := hex.EncodeToString(apifooHMACSHA256(apifooAWSV4SigningKey(m.secretKey, dateStamp, m.region, "s3"), []byte(sts)))
++			wantAuth := "AWS4-HMAC-SHA256 Credential=" + m.accessKey + "/" + credScope + ", SignedHeaders=" + signedHeaders + ", Signature=" + wantSig
++			if r.Header.Get("Authorization") != wantAuth {
++				w.WriteHeader(http.StatusForbidden)
++				_, _ = w.Write([]byte("signature mismatch"))
++				return
++			}
++			m.mu.Lock()
++			m.lastAuthHdr = r.Header.Get("Authorization")
++			m.objects[r.URL.Path] = body
++			m.ctypes[r.URL.Path] = r.Header.Get("Content-Type")
++			m.mu.Unlock()
++			w.WriteHeader(http.StatusOK)
++
++		case http.MethodGet:
++			q := r.URL.Query()
++			if q.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" {
++				w.WriteHeader(http.StatusForbidden)
++				_, _ = w.Write([]byte("missing presign algorithm"))
++				return
++			}
++			amzDate := q.Get("X-Amz-Date")
++			if len(amzDate) < 8 {
++				w.WriteHeader(http.StatusForbidden)
++				return
++			}
++			dateStamp := amzDate[:8]
++			credScope := dateStamp + "/" + m.region + "/s3/aws4_request"
++			if q.Get("X-Amz-Credential") != m.accessKey+"/"+credScope {
++				w.WriteHeader(http.StatusForbidden)
++				_, _ = w.Write([]byte("bad credential"))
++				return
++			}
++			// Recompute presigned GET signature from raw query excluding X-Amz-Signature.
++			rawQ := r.URL.RawQuery
++			idx := strings.LastIndex(rawQ, "&X-Amz-Signature=")
++			if idx <= 0 {
++				w.WriteHeader(http.StatusForbidden)
++				_, _ = w.Write([]byte("missing signature"))
++				return
++			}
++			canonicalQuery := rawQ[:idx]
++			gotSig := rawQ[idx+len("&X-Amz-Signature="):]
++			canonicalReq := strings.Join([]string{
++				http.MethodGet,
++				r.URL.EscapedPath(),
++				canonicalQuery,
++				"host:" + r.Host + "\n",
++				"host",
++				"UNSIGNED-PAYLOAD",
++			}, "\n")
++			reqHash := sha256.Sum256([]byte(canonicalReq))
++			sts := strings.Join([]string{
++				"AWS4-HMAC-SHA256",
++				amzDate,
++				credScope,
++				hex.EncodeToString(reqHash[:]),
++			}, "\n")
++			wantSig := hex.EncodeToString(apifooHMACSHA256(apifooAWSV4SigningKey(m.secretKey, dateStamp, m.region, "s3"), []byte(sts)))
++			if gotSig != wantSig {
++				w.WriteHeader(http.StatusForbidden)
++				_, _ = w.Write([]byte("presign signature mismatch"))
++				return
++			}
++			m.mu.Lock()
++			data, ok := m.objects[r.URL.Path]
++			ct := m.ctypes[r.URL.Path]
++			m.mu.Unlock()
++			if !ok {
++				w.WriteHeader(http.StatusNotFound)
++				return
++			}
++			w.Header().Set("Content-Type", ct)
++			w.WriteHeader(http.StatusOK)
++			_, _ = w.Write(data)
++
++		default:
++			w.WriteHeader(http.StatusMethodNotAllowed)
++		}
++	}))
++	t.Cleanup(m.srv.Close)
++	return m
++}
++
++func setupR2TestEnv(t *testing.T, m *mockR2Server) {
++	t.Helper()
++	oldBackoff := apifooAsyncR2RetryBackoff
++	oldClient := apifooAsyncR2HTTP
++	apifooAsyncR2RetryBackoff = time.Millisecond
++	apifooAsyncR2HTTP = m.srv.Client()
++	t.Cleanup(func() {
++		apifooAsyncR2RetryBackoff = oldBackoff
++		apifooAsyncR2HTTP = oldClient
++	})
++	t.Setenv("APIFOO_ASYNC_R2_ENABLED", "true")
++	t.Setenv("APIFOO_ASYNC_R2_ENDPOINT", m.srv.URL)
++	t.Setenv("APIFOO_ASYNC_R2_BUCKET", "apifoo-async-images")
++	t.Setenv("APIFOO_ASYNC_R2_ACCESS_KEY_ID", m.accessKey)
++	t.Setenv("APIFOO_ASYNC_R2_SECRET_ACCESS_KEY", m.secretKey)
++	t.Setenv("APIFOO_ASYNC_R2_REGION", m.region)
++	t.Setenv("APIFOO_ASYNC_R2_PREFIX", "image-tasks/")
++	t.Setenv("APIFOO_ASYNC_R2_PUBLIC_BASE_URL", "")
++	t.Setenv("APIFOO_ASYNC_R2_PRESIGN_HOURS", "24")
++	t.Setenv("APIFOO_ASYNC_R2_FALLBACK_LOCAL", "true")
++}
++
++func TestApifooAsyncR2_UploadPresignAndDownload(t *testing.T) {
++	mock := newMockR2Server(t, "AKIAEXAMPLE123", "secret-key-example-456", "auto")
++	setupR2TestEnv(t, mock)
++
++	dir := t.TempDir()
++	png := apifooTestPNG(t)
++
++	gotURL, err := apifooAsyncSaveAsset(context.Background(), dir, "gimg_0123456789abcdef0123456789abcdef-0.png", "image/png", png, "https://api.foo/v1beta/media")
++	if err != nil {
++		t.Fatalf("save asset: %v", err)
++	}
++	u, err := url.Parse(gotURL)
++	if err != nil {
++		t.Fatalf("parse url: %v", err)
++	}
++	if u.Path != "/apifoo-async-images/image-tasks/gimg_0123456789abcdef0123456789abcdef-0.png" {
++		t.Fatalf("unexpected R2 path: %s", u.Path)
++	}
++	if u.Query().Get("X-Amz-Expires") != "86400" {
++		t.Fatalf("unexpected expires: %s", u.Query().Get("X-Amz-Expires"))
++	}
++	// Verify local disk was NOT written when R2 succeeded.
++	if _, err := os.Stat(filepath.Join(dir, "gimg_0123456789abcdef0123456789abcdef-0.png")); !os.IsNotExist(err) {
++		t.Fatalf("expected no local file written when R2 succeeded")
++	}
++	// Download via the presigned URL and verify bytes + signature.
++	resp, err := mock.srv.Client().Get(gotURL)
++	if err != nil {
++		t.Fatalf("GET presigned url: %v", err)
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		body, _ := io.ReadAll(resp.Body)
++		t.Fatalf("GET presigned url status=%d body=%s", resp.StatusCode, string(body))
++	}
++	gotBytes, _ := io.ReadAll(resp.Body)
++	if !bytes.Equal(gotBytes, png) {
++		t.Fatalf("downloaded bytes mismatch: got %d want %d", len(gotBytes), len(png))
++	}
++	if resp.Header.Get("Content-Type") != "image/png" {
++		t.Fatalf("unexpected content-type: %q", resp.Header.Get("Content-Type"))
++	}
++}
++
++func TestApifooAsyncR2_RetryThenSucceed(t *testing.T) {
++	mock := newMockR2Server(t, "AKIAEXAMPLE123", "secret-key-example-456", "auto")
++	mock.failPuts.Store(2)
++	mock.failStatus = http.StatusServiceUnavailable
++	setupR2TestEnv(t, mock)
++
++	dir := t.TempDir()
++	png := apifooTestPNG(t)
++
++	gotURL, err := apifooAsyncSaveAsset(context.Background(), dir, "imgtask_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-0.png", "image/png", png, "https://api.foo/v1/images/files")
++	if err != nil {
++		t.Fatalf("expected retry to succeed: %v", err)
++	}
++	if mock.putCalls.Load() != 3 {
++		t.Fatalf("putCalls=%d want 3", mock.putCalls.Load())
++	}
++	if !strings.Contains(gotURL, "X-Amz-Signature=") {
++		t.Fatalf("expected presigned R2 URL, got %s", gotURL)
++	}
++}
++
++func TestApifooAsyncR2_NonRetryable403FallsBackToLocal(t *testing.T) {
++	mock := newMockR2Server(t, "AKIAEXAMPLE123", "secret-key-example-456", "auto")
++	mock.failPuts.Store(10)
++	mock.failStatus = http.StatusForbidden
++	setupR2TestEnv(t, mock)
++
++	dir := t.TempDir()
++	png := apifooTestPNG(t)
++
++	gotURL, err := apifooAsyncSaveAsset(context.Background(), dir, "gimg_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-0.png", "image/png", png, "https://api.foo/v1beta/media")
++	if err != nil {
++		t.Fatalf("expected local fallback to succeed: %v", err)
++	}
++	if mock.putCalls.Load() != 1 {
++		t.Fatalf("403 should fail fast without retries, putCalls=%d", mock.putCalls.Load())
++	}
++	if gotURL != "https://api.foo/v1beta/media/gimg_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-0.png" {
++		t.Fatalf("unexpected fallback url: %s", gotURL)
++	}
++	localBytes, err := os.ReadFile(filepath.Join(dir, "gimg_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-0.png"))
++	if err != nil || !bytes.Equal(localBytes, png) {
++		t.Fatalf("local fallback file missing or corrupted: err=%v", err)
++	}
++}
++
++func TestApifooAsyncR2_FallbackDisabledReturnsError(t *testing.T) {
++	mock := newMockR2Server(t, "AKIAEXAMPLE123", "secret-key-example-456", "auto")
++	mock.failPuts.Store(10)
++	mock.failStatus = http.StatusInternalServerError
++	setupR2TestEnv(t, mock)
++	t.Setenv("APIFOO_ASYNC_R2_FALLBACK_LOCAL", "false")
++
++	dir := t.TempDir()
++	_, err := apifooAsyncSaveAsset(context.Background(), dir, "gimg_cccccccccccccccccccccccccccccccc-0.png", "image/png", apifooTestPNG(t), "https://api.foo/v1beta/media")
++	if err == nil {
++		t.Fatalf("expected error when fallback disabled and R2 fails")
++	}
++}
++
++func TestApifooAsyncR2_PublicBaseURL(t *testing.T) {
++	mock := newMockR2Server(t, "AKIAEXAMPLE123", "secret-key-example-456", "auto")
++	setupR2TestEnv(t, mock)
++	t.Setenv("APIFOO_ASYNC_R2_PUBLIC_BASE_URL", "https://img.example.com/")
++
++	gotURL, err := apifooAsyncSaveAsset(context.Background(), t.TempDir(), "gimg_dddddddddddddddddddddddddddddddd-0.png", "image/png", apifooTestPNG(t), "https://api.foo/v1beta/media")
++	if err != nil {
++		t.Fatalf("save asset: %v", err)
++	}
++	if gotURL != "https://img.example.com/image-tasks/gimg_dddddddddddddddddddddddddddddddd-0.png" {
++		t.Fatalf("unexpected public base url: %s", gotURL)
++	}
++}
++
++func TestApifooAsyncR2_GeminiAndOpenAIEndToEnd(t *testing.T) {
++	mock := newMockR2Server(t, "AKIAEXAMPLE123", "secret-key-example-456", "auto")
++	setupR2TestEnv(t, mock)
++
++	dir := t.TempDir()
++	t.Setenv("APIFOO_ASYNC_IMAGE_DIR", dir)
++	png := apifooTestPNG(t)
++	b64 := base64.StdEncoding.EncodeToString(png)
++
++	// 1. Gemini async path
++	gemBody := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"` + b64 + `"}}]},"finishReason":"STOP"}]}`)
++	_, outputs, err := apifooGeminiStoreMedia("gimg_11111111111111111111111111111111", gemBody, "https://api.foo/v1beta/media")
++	if err != nil {
++		t.Fatalf("apifooGeminiStoreMedia: %v", err)
++	}
++	if len(outputs) != 1 || !strings.HasPrefix(outputs[0].URL, mock.srv.URL+"/apifoo-async-images/image-tasks/gimg_11111111111111111111111111111111-0.png?") {
++		t.Fatalf("unexpected gemini outputs: %+v", outputs)
++	}
++	resp, err := mock.srv.Client().Get(outputs[0].URL)
++	if err != nil || resp.StatusCode != http.StatusOK {
++		t.Fatalf("download gemini R2 url failed: err=%v resp=%v", err, resp)
++	}
++	got, _ := io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if !bytes.Equal(got, png) {
++		t.Fatalf("gemini R2 bytes mismatch")
++	}
++
++	// 2. OpenAI Images async path
++	oaiBody := []byte(`{"created":1798780000,"data":[{"b64_json":"` + b64 + `"}]}`)
++	rewritten, firstURL, err := apifooAsyncImageStoreImages(context.Background(), "imgtask_22222222222222222222222222222222", oaiBody, "https://api.foo/v1/images/files")
++	if err != nil {
++		t.Fatalf("apifooAsyncImageStoreImages: %v", err)
++	}
++	if !strings.HasPrefix(firstURL, mock.srv.URL+"/apifoo-async-images/image-tasks/imgtask_22222222222222222222222222222222-0.png?") {
++		t.Fatalf("unexpected openai firstURL: %s", firstURL)
++	}
++	var parsed struct {
++		Data []struct {
++			URL     string `json:"url"`
++			B64JSON string `json:"b64_json"`
++		} `json:"data"`
++	}
++	if err := json.Unmarshal(rewritten, &parsed); err != nil || len(parsed.Data) != 1 || parsed.Data[0].URL != firstURL || parsed.Data[0].B64JSON != "" {
++		t.Fatalf("unexpected openai rewritten payload: %s", string(rewritten))
++	}
++	resp2, err := mock.srv.Client().Get(firstURL)
++	if err != nil || resp2.StatusCode != http.StatusOK {
++		t.Fatalf("download openai R2 url failed: err=%v resp=%v", err, resp2)
++	}
++	got2, _ := io.ReadAll(resp2.Body)
++	resp2.Body.Close()
++	if !bytes.Equal(got2, png) {
++		t.Fatalf("openai R2 bytes mismatch")
 +	}
 +}
 diff --git a/main.go b/main.go
