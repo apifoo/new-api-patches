@@ -104,14 +104,14 @@ Codex web search: lets OpenAI-type channels whose host is listed also relay `POS
 思考 token 照样按输出计费：有的上游（如 xAI / Grok）的 `completion_tokens` 只算正文，思考 token 单独写在 `completion_tokens_details.reasoning_tokens`，`total_tokens` = 输入 + 正文 + 思考；OpenAI 类型渠道原来只按 `completion_tokens` 计费，思考部分没算钱。
 
 - 只在 `reasoning_tokens` > 0 且 `total_tokens` 正好等于 输入 + `completion_tokens` + 思考 时，把思考 token 加进输出 token 计费；纯思考截断单（`total_tokens <= 0` 且 `completion_tokens == 0`、`reasoning_tokens > 0`）按 `reasoning_tokens` 计输出防零扣费。标准 OpenAI 写法（`completion_tokens` 已含思考）对不上这个等式，不受影响。
-- 非流式 `prompt_tokens == 0` 构造 `fallbackUsage` 前先折入并保留 `CompletionTokenDetails`；折入后同步更新 `usage.BillingUsage.OpenAIUsage`（Completion/Output/TotalTokens），覆盖 `/v1/chat/completions`（流式/非流式）与 `/v1/responses`（`service.ApplyResponsesUsage` 非流式/流式/WebSocket）。
-- 改动：新文件 `relay/channel/openai/apifoo_reasoning_usage.go`（另加测试），`relay/channel/openai/usage.go`、`relay/channel/openai/relay-openai.go` 与 `service/responses_usage.go`。
+- 非流式 `prompt_tokens == 0` 构造 `fallbackUsage` 前先折入并保留 `CompletionTokenDetails`；折入后同步更新 `usage.BillingUsage.OpenAIUsage`（Completion/Output/TotalTokens）与结算快照 `info.Generation.Usage`，覆盖 `/v1/chat/completions`（流式/非流式）、Chat → Responses 跨协议转发与 `/v1/responses`（`service.ApplyResponsesUsage` 非流式/流式/WebSocket）。
+- 改动：新文件 `relay/channel/openai/apifoo_reasoning_usage.go`（另加测试），`relay/channel/openai/usage.go`、`relay/channel/openai/relay-openai.go`、`relay/channel/openai/responses_via_chat.go` 与 `service/responses_usage.go`。
 
 Bills reasoning tokens as output: some upstreams (e.g. xAI / Grok) report only the visible text in `completion_tokens`, list reasoning tokens separately in `completion_tokens_details.reasoning_tokens`, and set `total_tokens` = prompt + completion + reasoning. OpenAI-type channels billed only `completion_tokens`, leaving reasoning unbilled.
 
 - Only when `reasoning_tokens` > 0 and `total_tokens` equals exactly prompt + `completion_tokens` + reasoning are the reasoning tokens added to the billed completion tokens; pure-reasoning truncated responses (`total_tokens <= 0` and `completion_tokens == 0` with `reasoning_tokens > 0`) bill `reasoning_tokens` to prevent zero-billing. Standard OpenAI usage (reasoning already inside `completion_tokens`) never matches, so it is unaffected.
-- Preserves `CompletionTokenDetails` and folds reasoning before `fallbackUsage` on non-stream `prompt_tokens == 0`, and applies the same fold to `/v1/responses` (`service.ApplyResponsesUsage` for non-stream, SSE, and WebSocket).
-- Changes: new file `relay/channel/openai/apifoo_reasoning_usage.go` (plus tests), plus calls in `relay/channel/openai/usage.go`, `relay/channel/openai/relay-openai.go`, and `service/responses_usage.go`.
+- Preserves `CompletionTokenDetails` and folds reasoning before `fallbackUsage` on non-stream `prompt_tokens == 0`, syncs `info.Generation.Usage` for settlement across `/v1/chat/completions` and Chat-to-Responses handlers, and applies the same fold to `/v1/responses` (`service.ApplyResponsesUsage` for non-stream, SSE, and WebSocket).
+- Changes: new file `relay/channel/openai/apifoo_reasoning_usage.go` (plus tests), plus calls in `relay/channel/openai/usage.go`, `relay/channel/openai/relay-openai.go`, `relay/channel/openai/responses_via_chat.go`, and `service/responses_usage.go`.
 
 ### apifoo-sse-error-partial-usage.patch
 

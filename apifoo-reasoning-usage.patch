@@ -46,10 +46,10 @@ index 000000000..cfbfe4b8b
 +}
 diff --git a/relay/channel/openai/apifoo_reasoning_usage_test.go b/relay/channel/openai/apifoo_reasoning_usage_test.go
 new file mode 100644
-index 000000000..5ba4b6b55
+index 000000000..9fdccd209
 --- /dev/null
 +++ b/relay/channel/openai/apifoo_reasoning_usage_test.go
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,208 @@
 +package openai
 +
 +import (
@@ -119,11 +119,14 @@ index 000000000..5ba4b6b55
 +	c, _ := gin.CreateTestContext(rec)
 +	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 +	resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}
-+	usage, apiErr := OpenaiHandler(c, apifooReasonInfo(false), resp)
++	info := apifooReasonInfo(false)
++	usage, apiErr := OpenaiHandler(c, info, resp)
 +	require.Nil(t, apiErr)
 +	require.NotNil(t, usage)
 +	assert.Equal(t, 71, usage.CompletionTokens, "reasoning must be billed as output")
 +	assert.Equal(t, 1152, usage.PromptTokensDetails.CachedTokens, "cache details must survive")
++	require.NotNil(t, info.Generation.Usage)
++	assert.Equal(t, 71, info.Generation.Usage.CompletionTokens, "settlement generation usage must also fold reasoning")
 +}
 +
 +func TestApifooReasoningUsage_Stream(t *testing.T) {
@@ -138,11 +141,14 @@ index 000000000..5ba4b6b55
 +	c, _ := gin.CreateTestContext(rec)
 +	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 +	resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}
-+	usage, apiErr := OaiStreamHandler(c, apifooReasonInfo(true), resp)
++	info := apifooReasonInfo(true)
++	usage, apiErr := OaiStreamHandler(c, info, resp)
 +	require.Nil(t, apiErr)
 +	require.NotNil(t, usage)
 +	assert.Equal(t, 71, usage.CompletionTokens, "reasoning must be billed as output")
 +	assert.Equal(t, 1152, usage.PromptTokensDetails.CachedTokens, "cache details must survive")
++	require.NotNil(t, info.Generation.Usage)
++	assert.Equal(t, 71, info.Generation.Usage.CompletionTokens, "settlement generation usage must also fold reasoning")
 +}
 +
 +// P0-4 regression: non-stream response with prompt_tokens=0 and pure-reasoning
@@ -164,6 +170,8 @@ index 000000000..5ba4b6b55
 +	assert.Equal(t, 500, usage.CompletionTokens, "pure reasoning truncated completion must not bill zero")
 +	assert.Equal(t, 620, usage.TotalTokens)
 +	assert.Equal(t, 500, usage.CompletionTokenDetails.ReasoningTokens)
++	require.NotNil(t, info.Generation.Usage)
++	assert.Equal(t, 500, info.Generation.Usage.CompletionTokens, "settlement generation usage must also fold pure reasoning")
 +}
 +
 +func TestApifooReasoningUsage_NonStreamZeroPromptXaiStyle(t *testing.T) {
@@ -182,6 +190,8 @@ index 000000000..5ba4b6b55
 +	assert.Equal(t, 71, usage.CompletionTokens, "separate reasoning must fold before fallbackUsage overwrites TotalTokens")
 +	assert.Equal(t, 151, usage.TotalTokens)
 +	assert.Equal(t, 70, usage.CompletionTokenDetails.ReasoningTokens)
++	require.NotNil(t, info.Generation.Usage)
++	assert.Equal(t, 71, info.Generation.Usage.CompletionTokens, "settlement generation usage must also fold reasoning")
 +}
 +
 +func TestApifooReasoningUsage_ResponsesEndpoints(t *testing.T) {
@@ -249,10 +259,10 @@ index 000000000..5ba4b6b55
 +	assert.Equal(t, 71, u4.CompletionTokens)
 +}
 diff --git a/relay/channel/openai/relay-openai.go b/relay/channel/openai/relay-openai.go
-index f512971d6..e7848bd39 100644
+index d706391f1..80bb6efb5 100644
 --- a/relay/channel/openai/relay-openai.go
 +++ b/relay/channel/openai/relay-openai.go
-@@ -307,6 +307,10 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
+@@ -395,6 +395,10 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
  
  	usageModified := false
  	if simpleResponse.Usage.PromptTokens == 0 {
@@ -263,7 +273,7 @@ index f512971d6..e7848bd39 100644
  		completionTokens := simpleResponse.Usage.CompletionTokens
  		if completionTokens == 0 {
  			for _, choice := range simpleResponse.Choices {
-@@ -315,9 +319,11 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
+@@ -403,9 +407,11 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
  			}
  		}
  		fallbackUsage := &dto.Usage{
@@ -278,23 +288,52 @@ index f512971d6..e7848bd39 100644
  		}
  		simpleResponse.Usage = *fallbackUsage
  		usageModified = true
+diff --git a/relay/channel/openai/responses_via_chat.go b/relay/channel/openai/responses_via_chat.go
+index 72825c70e..7d4194155 100644
+--- a/relay/channel/openai/responses_via_chat.go
++++ b/relay/channel/openai/responses_via_chat.go
+@@ -31,6 +31,10 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
+ 	if apiErr := decodeChatResponse(c, info, resp.StatusCode, body, &chatResp); apiErr != nil {
+ 		return nil, apiErr
+ 	}
++	apifooFoldSeparateReasoning(&chatResp.Usage) // apifoo patch (apifoo-reasoning-usage)
++	if info.Generation.Usage != nil && info.Generation.Usage != &chatResp.Usage {
++		apifooFoldSeparateReasoning(info.Generation.Usage)
++	}
+ 	if responseID := helper.GetResponseID(c); responseID != "" {
+ 		chatResp.Id = responseID
+ 	}
+@@ -182,6 +186,10 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
+ 	}
+ 
+ 	usage := state.Usage()
++	apifooFoldSeparateReasoning(usage) // apifoo patch (apifoo-reasoning-usage)
++	if info.Generation.Usage != nil && info.Generation.Usage != usage {
++		apifooFoldSeparateReasoning(info.Generation.Usage)
++	}
+ 	noUpstreamUsage := usage == nil || usage.TotalTokens == 0
+ 	if upstreamFailure != nil && noUpstreamUsage && state.UsageText() == "" {
+ 		// The stream failed before any output reached the client, which
 diff --git a/relay/channel/openai/usage.go b/relay/channel/openai/usage.go
-index cd43f5354..1851d1714 100644
+index cd43f5354..dc14c8dcf 100644
 --- a/relay/channel/openai/usage.go
 +++ b/relay/channel/openai/usage.go
-@@ -11,6 +11,7 @@ func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, res
+@@ -11,6 +11,10 @@ func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, res
  	if info == nil || usage == nil {
  		return
  	}
 +	apifooFoldSeparateReasoning(usage) // apifoo patch: xAI-style reasoning outside completion_tokens
++	if info.Generation.Usage != nil && info.Generation.Usage != usage {
++		apifooFoldSeparateReasoning(info.Generation.Usage)
++	}
  
  	switch info.ChannelType {
  	case constant.ChannelTypeDeepSeek:
 diff --git a/service/responses_usage.go b/service/responses_usage.go
-index 21f1944bc..6ccc2ff94 100644
+index 03d6bcbcf..33a4c697b 100644
 --- a/service/responses_usage.go
 +++ b/service/responses_usage.go
-@@ -164,9 +164,42 @@ func ApplyResponsesUsage(dst *dto.Usage, src *dto.Usage) {
+@@ -436,9 +436,42 @@ func ApplyResponsesUsage(dst *dto.Usage, src *dto.Usage) {
  		incoming.CompletionTokenDetails = *src.OutputTokensDetails
  	}
  	incoming.PromptCacheHitTokens = src.PromptCacheHitTokens

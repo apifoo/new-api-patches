@@ -125,7 +125,7 @@ index 000000000..a2889c802
 +}
 diff --git a/relay/channel/claude/apifoo_sse_error_partial_usage_test.go b/relay/channel/claude/apifoo_sse_error_partial_usage_test.go
 new file mode 100644
-index 000000000..ec9ada553
+index 000000000..af84964d7
 --- /dev/null
 +++ b/relay/channel/claude/apifoo_sse_error_partial_usage_test.go
 @@ -0,0 +1,358 @@
@@ -314,7 +314,7 @@ index 000000000..ec9ada553
 +			assert.Contains(t, body, tc.wantError)
 +			assert.Equal(t, 1, strings.Count(body, tc.wantError), "error frame must be sent exactly once")
 +			assert.Contains(t, body, "Upstream access forbidden")
-+			if tc.format == types.RelayFormatOpenAI || tc.format == types.RelayFormatGemini {
++			if tc.format == types.RelayFormatOpenAI {
 +				assert.Contains(t, body, "data: [DONE]")
 +			}
 +		})
@@ -488,29 +488,29 @@ index 000000000..ec9ada553
 +	assert.NotContains(t, body, "data: [DONE]", "Responses SSE must not emit Chat [DONE]")
 +}
 diff --git a/relay/channel/claude/relay-claude.go b/relay/channel/claude/relay-claude.go
-index 3e7367b9f..95cb9b802 100644
+index 3b04cb77d..399c4717d 100644
 --- a/relay/channel/claude/relay-claude.go
 +++ b/relay/channel/claude/relay-claude.go
-@@ -318,16 +318,23 @@ func recordClaudeServerToolUse(info *relaycommon.RelayInfo, serverToolUse *dto.C
- // reaches the client, retrying would splice a second message into the first.
- func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *types.NewAPIError) (*dto.Usage, *types.NewAPIError) {
+@@ -358,16 +358,23 @@ func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *
+ 		}
+ 	}
  	if streamErr != nil {
 -		if !s.started {
 +		// apifoo patch (apifoo-sse-error-partial-usage): 上游已下发 usage 后流内报 Claude event:error 时，
-+		// 不再按 !started / !hasOutput 丢弃账单，透传错误帧并照常按已观测 usage 计费（不重试、不禁用渠道）。
++		// 不再按 !started / !sentOutput 丢弃账单，透传错误帧并照常按已观测 usage 计费（不重试、不禁用渠道）。
 +		hasObservedPartial := apifooIsClaudeUpstreamError(streamErr) && apifooHasObservedClaudeUsage(s.Usage)
 +		if !s.started && !hasObservedPartial {
  			return nil, streamErr
  		}
--		if !s.hasOutput {
-+		if !s.hasOutput && !hasObservedPartial {
+-		if !s.sentOutput {
++		if !s.sentOutput && !hasObservedPartial {
  			types.ErrOptionWithSkipRetry()(streamErr)
  			return nil, streamErr
  		}
  		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
  		helper.StreamErrorData(c, info.RelayFormat, streamErr)
 -		completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
-+		if s.hasOutput {
++		if s.sentOutput {
 +			completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
 +		} else {
 +			apifooFinalizeObservedClaudeUsage(s.ClaudeResponseInfo)
@@ -519,10 +519,10 @@ index 3e7367b9f..95cb9b802 100644
  	}
  	completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
 diff --git a/relay/channel/claude/relay_claude_test.go b/relay/channel/claude/relay_claude_test.go
-index fddc2bc45..d9decf233 100644
+index 07e908619..69dfb8a5c 100644
 --- a/relay/channel/claude/relay_claude_test.go
 +++ b/relay/channel/claude/relay_claude_test.go
-@@ -92,17 +92,18 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
+@@ -337,17 +337,18 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
  		{name: "error before any event may retry", format: types.RelayFormatClaude, events: []string{overloaded}, wantErr: true, wantRetry: true},
  		{name: "filtered ping permits chat retry", format: types.RelayFormatOpenAI, events: []string{ping, overloaded}, wantErr: true, wantRetry: true},
  		{name: "filtered ping permits responses retry", format: types.RelayFormatOpenAIResponses, events: []string{ping, overloaded}, wantErr: true, wantRetry: true},
@@ -531,7 +531,7 @@ index fddc2bc45..d9decf233 100644
 -		{name: "filtered hosted tool arguments are not chat output", format: types.RelayFormatOpenAI, events: []string{start, hosted, input, overloaded}, wantErr: true},
 -		{name: "buffered hosted tool arguments are not responses output", format: types.RelayFormatOpenAIResponses, events: []string{start, hosted, input, overloaded}, wantErr: true, wantBody: []string{"event: response.failed\n"}},
 +		// apifoo-sse-error-partial-usage: message_start 已带 input_tokens:1000/output_tokens:1，流内报 claude_error 须照常按已观测 usage 计费且不重试
-+		{name: "role and thinking filtered by Gemini bills observed usage", format: types.RelayFormatGemini, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 1, wantBody: []string{`"error":`, `"overloaded_error"`}},
++		{name: "role and thinking filtered by Gemini bills observed usage", format: types.RelayFormatGemini, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 1, wantBody: []string{`"error":`, `"Overloaded"`}},
 +		{name: "error after message_start bills observed usage", format: types.RelayFormatClaude, events: []string{start, overloaded}, wantInput: 1000, wantOutput: 1, wantBody: []string{"event: error\n", `"type":"overloaded_error"`}},
 +		{name: "filtered hosted tool arguments bill observed chat usage", format: types.RelayFormatOpenAI, events: []string{start, hosted, input, overloaded}, wantInput: 1000, wantOutput: 1, wantBody: []string{`"error":`, `"overloaded_error"`, "data: [DONE]"}},
 +		{name: "buffered hosted tool arguments bill observed responses usage", format: types.RelayFormatOpenAIResponses, events: []string{start, hosted, input, overloaded}, wantInput: 1000, wantOutput: 1, wantBody: []string{"event: response.failed\n"}},
@@ -547,20 +547,20 @@ index fddc2bc45..d9decf233 100644
  	} {
  		t.Run(tc.name, func(t *testing.T) {
 diff --git a/relay/channel/claude/relay_responses.go b/relay/channel/claude/relay_responses.go
-index 43f791c39..6b41e7573 100644
+index a528a1fb7..b9c7928f4 100644
 --- a/relay/channel/claude/relay_responses.go
 +++ b/relay/channel/claude/relay_responses.go
-@@ -85,6 +85,9 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
+@@ -69,6 +69,9 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
  		}
  	})
  	info.StreamStatus.RequireTerminal()
 +	// apifoo patch (apifoo-sse-error-partial-usage): 上游已下发 usage 后流内报 Claude event:error 时，
 +	// 保留已观测 usage 照常计费，并确保透传 response.failed、不重试、不禁用渠道。
 +	hasObservedPartial := apifooIsClaudeUpstreamError(upstreamErr) && apifooHasObservedClaudeUsage(stream.Usage)
- 	if stream.hasOutput || upstreamErr == nil && writeErr == nil {
+ 	if stream.sentOutput || upstreamErr == nil && writeErr == nil {
  		completeClaudeStreamUsage(c, info, stream.ClaudeResponseInfo)
  	}
-@@ -101,12 +104,20 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
+@@ -85,12 +88,20 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
  	}
  
  	if upstreamErr != nil {
@@ -574,7 +574,7 @@ index 43f791c39..6b41e7573 100644
 +			if hasObservedPartial {
 +				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 +				_ = apifooSendResponsesErrorEvents(c, stream, upstreamErr)
-+				if !stream.hasOutput {
++				if !stream.sentOutput {
 +					apifooFinalizeObservedClaudeUsage(stream.ClaudeResponseInfo)
 +				}
 +				return stream.Usage, nil
@@ -582,10 +582,10 @@ index 43f791c39..6b41e7573 100644
  			return nil, upstreamErr
  		}
  		writeErr = stream.sendResponsesResults(c, results)
-@@ -116,13 +127,16 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
+@@ -100,13 +111,16 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
  		// A zero usage object can still incur a fixed charge. Return the
  		// actual failure so the relay refunds the reservation.
- 		if !stream.hasOutput {
+ 		if !stream.sentOutput {
 -			return nil, upstreamErr
 +			if !hasObservedPartial {
 +				return nil, upstreamErr
@@ -596,8 +596,8 @@ index 43f791c39..6b41e7573 100644
  	if writeErr != nil {
  		// A failed terminal write cannot undo output delivered earlier.
  		info.StreamStatus.MarkFailed(string(writeErr.GetErrorCode()), "", writeErr.StatusCode)
--		if !stream.hasOutput {
-+		if !stream.hasOutput && !hasObservedPartial {
+-		if !stream.sentOutput {
++		if !stream.sentOutput && !hasObservedPartial {
  			return nil, writeErr
  		}
  		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)

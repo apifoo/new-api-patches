@@ -3767,10 +3767,10 @@ index 000000000..d3ef4b707
 +	}
 +}
 diff --git a/main.go b/main.go
-index bf26d2d3e..70a5ce9f4 100644
+index 8b32ea320..c7c59a0d2 100644
 --- a/main.go
 +++ b/main.go
-@@ -259,6 +259,14 @@ func main() {
+@@ -270,6 +270,14 @@ func main() {
  	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
  	// [apifoo-drain] 通知正在续读的流进入关机宽限收尾（最多 25s），避免拖到 Docker 65s 强杀。
  	helper.NotifyShutdown()
@@ -3785,14 +3785,14 @@ index bf26d2d3e..70a5ce9f4 100644
  
  	// SSE streams may run for minutes; give them time to finish before forced exit
  	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
-@@ -269,6 +277,7 @@ func main() {
- 	} else if err := controller.WaitForAccountEmails(ctx); err != nil {
- 		common.SysError(common.LogText("Timed out waiting for account emails during shutdown"))
+@@ -279,6 +287,7 @@ func main() {
+ 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+ 		_ = srv.Close()
  	}
 +	<-asyncImagesDone
- 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
- 	if common.DataExportEnabled {
- 		model.SaveQuotaDataCache()
+ 	// After HTTP/SSE allow 15s for producers, 5s for submitted work,
+ 	// 30s for batch accounting and 5s for dashboard statistics.
+ 	err = shutdownAccounting(shutdown, 15*time.Second, 5*time.Second, 30*time.Second)
 diff --git a/relay/channel/api_request.go b/relay/channel/api_request.go
 index 0780e51ec..a1b694840 100644
 --- a/relay/channel/api_request.go
@@ -3828,10 +3828,10 @@ index 0780e51ec..a1b694840 100644
  		return nil, fmt.Errorf("new request failed: %w", err)
  	}
 diff --git a/router/relay-router.go b/router/relay-router.go
-index ea907aceb..b06c42b36 100644
+index 71fdc8cae..bf3b4694c 100644
 --- a/router/relay-router.go
 +++ b/router/relay-router.go
-@@ -17,6 +17,18 @@ func SetRelayRouter(router *gin.Engine) {
+@@ -18,6 +18,18 @@ func SetRelayRouter(router *gin.Engine) {
  	router.Use(middleware.DecompressRequestMiddleware())
  	router.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
  	router.Use(middleware.StatsMiddleware())
@@ -3850,7 +3850,7 @@ index ea907aceb..b06c42b36 100644
  	// https://platform.openai.com/docs/api-reference/introduction
  	modelsRouter := router.Group("/v1/models")
  	modelsRouter.Use(middleware.RouteTag("relay"))
-@@ -208,6 +220,8 @@ func SetRelayRouter(router *gin.Engine) {
+@@ -209,6 +221,8 @@ func SetRelayRouter(router *gin.Engine) {
  			defaultPluginDispatcher.dispatch(c)
  		}
  	})
@@ -3859,7 +3859,7 @@ index ea907aceb..b06c42b36 100644
  	relayGeminiRouter.Use(middleware.RouteTag("relay"))
  	relayGeminiRouter.Use(middleware.SystemPerformanceCheck())
  	relayGeminiRouter.Use(middleware.TokenAuth())
-@@ -216,6 +230,10 @@ func SetRelayRouter(router *gin.Engine) {
+@@ -217,6 +231,10 @@ func SetRelayRouter(router *gin.Engine) {
  	{
  		// Gemini API 路径格式: /v1beta/models/{model_name}:{action}
  		relayGeminiRouter.POST("/models/*path", func(c *gin.Context) {

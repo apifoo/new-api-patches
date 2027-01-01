@@ -30,34 +30,34 @@ index 000000000..aaa507510
 +	require.Nil(t, out[0].GroupBillingExpr)
 +}
 diff --git a/controller/pricing.go b/controller/pricing.go
-index d6bf0d4cf..6aa75c2da 100644
+index d70500ec5..e72f69199 100644
 --- a/controller/pricing.go
 +++ b/controller/pricing.go
-@@ -33,6 +33,19 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
+@@ -31,6 +31,19 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
+ 		if len(item.EnableGroup) == 0 {
+ 			continue
  		}
- 		if len(groups) > 0 {
- 			item.EnableGroup = groups
-+			// apifoo patch: only the viewer's usable groups' own prices.
-+			if len(item.GroupBillingExpr) > 0 {
-+				own := make(map[string]string, len(item.GroupBillingExpr))
-+				for group, expr := range item.GroupBillingExpr {
-+					if _, ok := usableGroup[group]; ok {
-+						own[group] = expr
-+					}
-+				}
-+				item.GroupBillingExpr = nil
-+				if len(own) > 0 {
-+					item.GroupBillingExpr = own
++		// apifoo patch: only the viewer's usable groups' own prices.
++		if len(item.GroupBillingExpr) > 0 {
++			own := make(map[string]string, len(item.GroupBillingExpr))
++			for group, expr := range item.GroupBillingExpr {
++				if _, ok := usableGroup[group]; ok {
++					own[group] = expr
 +				}
 +			}
- 			filtered = append(filtered, item)
- 		}
- 	}
++			item.GroupBillingExpr = nil
++			if len(own) > 0 {
++				item.GroupBillingExpr = own
++			}
++		}
+ 		if !item.OrdinaryPricing {
+ 			item.OrdinaryPricingGroups = nil
+ 		} else if item.OrdinaryPricingGroups != nil {
 diff --git a/model/pricing.go b/model/pricing.go
-index fa2894c2a..565eb1013 100644
+index ccf7d9280..421d42aa7 100644
 --- a/model/pricing.go
 +++ b/model/pricing.go
-@@ -47,6 +47,7 @@ type Pricing struct {
+@@ -51,6 +51,7 @@ type Pricing struct {
  	SupportedEndpointTypes []constant.EndpointType              `json:"supported_endpoint_types"`
  	BillingMode            string                               `json:"billing_mode,omitempty"`
  	BillingExpr            string                               `json:"billing_expr,omitempty"`
@@ -65,7 +65,7 @@ index fa2894c2a..565eb1013 100644
  	BillingUsageSchema     map[string]jsplugin.UsageFieldSchema `json:"billing_usage_schema,omitempty"`
  	BillingUsageExamples   []jsplugin.UsageExample              `json:"billing_usage_examples,omitempty"`
  	PricingVersion         string                               `json:"pricing_version,omitempty"`
-@@ -411,6 +412,7 @@ func updatePricing() {
+@@ -450,6 +451,7 @@ func updatePricing() {
  			if expr, ok := billing_setting.GetBillingExpr(model); ok && strings.TrimSpace(expr) != "" {
  				pricing.BillingMode = billingMode
  				pricing.BillingExpr = expr
@@ -283,10 +283,10 @@ index bbf02e9ac..abd775686 100644
  	helper.SetEventStreamHeaders(c)
  	c.Status(http.StatusOK)
 diff --git a/relay/common/relay_info.go b/relay/common/relay_info.go
-index 8559d06db..1b6d6d69b 100644
+index f469c7487..0a1a76084 100644
 --- a/relay/common/relay_info.go
 +++ b/relay/common/relay_info.go
-@@ -187,9 +187,10 @@ type RelayInfo struct {
+@@ -217,9 +217,10 @@ type RelayInfo struct {
  	// TieredBillingSnapshot captures tiered billing rules at pre-consume time.
  	// Auto-group retries refresh its group-dependent fields before each attempt
  	// and again before settlement. Non-nil only when billing mode is "tiered_expr".
@@ -300,7 +300,7 @@ index 8559d06db..1b6d6d69b 100644
  	// ImageRequestCount is the effective quantity sent on the current attempt;
  	// ImageQuotaBeforeGroup is the frozen legacy estimate before request ratios.
  	ImageRequestCount     int
-@@ -265,6 +266,38 @@ func (info *RelayInfo) UpdateImageCount(count int64) {
+@@ -300,6 +301,38 @@ func (info *RelayInfo) UpdateImageCount(count int64) {
  	}
  }
  
@@ -839,10 +839,10 @@ index 8b939becf..f71be6166 100644
  	if err != nil {
  		return input, err
 diff --git a/relay/helper/price.go b/relay/helper/price.go
-index 2580a9c43..52da5eedd 100644
+index 739fe3d45..09df1092c 100644
 --- a/relay/helper/price.go
 +++ b/relay/helper/price.go
-@@ -342,7 +342,12 @@ func resolveBillingModelName(origin string) string {
+@@ -331,7 +331,12 @@ func resolveBillingModelName(origin string) string {
  }
  
  func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billingModelName string, promptTokens int, groupRatioInfo hosttypes.GroupRatioInfo) (hosttypes.PriceData, error) {
@@ -856,7 +856,7 @@ index 2580a9c43..52da5eedd 100644
  	if !ok {
  		return hosttypes.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", billingModelName)
  	}
-@@ -382,11 +387,17 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
+@@ -362,11 +367,17 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
  		return hosttypes.PriceData{}, err
  	}
  
@@ -876,7 +876,7 @@ index 2580a9c43..52da5eedd 100644
  		requestInput, err = ResolveImageBillingRequestInput(c, info, requestInput)
  		if err != nil {
  			return hosttypes.PriceData{}, err
-@@ -440,6 +451,8 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
+@@ -420,6 +431,8 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
  		QuotaPerUnit:              common.QuotaPerUnit,
  		ExprVersion:               billingexpr.ExprVersion(exprStr),
  	}
@@ -886,10 +886,10 @@ index 2580a9c43..52da5eedd 100644
  	info.BillingRequestInput = &requestInput
  
 diff --git a/relay/image_handler.go b/relay/image_handler.go
-index 30023bffb..b107e7756 100644
+index 9e02597b0..0a1703a09 100644
 --- a/relay/image_handler.go
 +++ b/relay/image_handler.go
-@@ -33,6 +33,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
+@@ -32,6 +32,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
  	info.InitChannelMeta(c)
  	info.BillingImageCount = nil
  	info.ImageRequestCount = 0
@@ -1535,10 +1535,10 @@ index 000000000..65c00b1a5
 +	wg.Wait()
 +}
 diff --git a/setting/billing_setting/tiered_billing.go b/setting/billing_setting/tiered_billing.go
-index a526d6b9d..bfd7ba00b 100644
+index f637d8c37..b074c6efa 100644
 --- a/setting/billing_setting/tiered_billing.go
 +++ b/setting/billing_setting/tiered_billing.go
-@@ -1,11 +1,13 @@
+@@ -1,12 +1,15 @@
  package billing_setting
  
  import (
@@ -1550,10 +1550,12 @@ index a526d6b9d..bfd7ba00b 100644
  	"strings"
 +	"sync/atomic"
  
- 	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/common"
  	"github.com/QuantumNous/new-api/pkg/billingexpr"
-@@ -26,19 +28,69 @@ const (
- 	maxTaskExprSmokeTests   = 64
+ 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+ 	"github.com/QuantumNous/new-api/setting/config"
+@@ -30,19 +33,69 @@ const (
+ 	maxTaskExprSmokeTests = 64
  )
  
 +// GroupBillingExprOption (apifoo patch) stores per-group overrides of a
@@ -1625,7 +1627,7 @@ index a526d6b9d..bfd7ba00b 100644
  }
  
  func init() {
-@@ -78,6 +130,124 @@ func GetBillingExpr(model string) (string, bool) {
+@@ -82,6 +135,124 @@ func GetBillingExpr(model string) (string, bool) {
  	return "", false
  }
  
@@ -1922,11 +1924,11 @@ index 000000000..359f20899
 +  })
 +})
 diff --git a/web/src/features/pricing/components/cached-price-cell.tsx b/web/src/features/pricing/components/cached-price-cell.tsx
-index 3226fa5e7..66f3fe158 100644
+index 4f226d77a..2c367acb8 100644
 --- a/web/src/features/pricing/components/cached-price-cell.tsx
 +++ b/web/src/features/pricing/components/cached-price-cell.tsx
 @@ -24,12 +24,13 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
- import { DEFAULT_TOKEN_UNIT } from '../constants'
+ import { DEFAULT_TOKEN_UNIT, FILTER_ALL } from '../constants'
  import { useBillingTime } from '../hooks/use-billing-time'
  import {
 +  getDisplayPricingGroup,
@@ -1940,7 +1942,7 @@ index 3226fa5e7..66f3fe158 100644
  import { formatPrice, stripTrailingZeros } from '../lib/price'
  import type { PricingModel } from '../types'
  import type { ModelPriceCellOptions } from './model-price-cell'
-@@ -44,12 +45,17 @@ export function CachedPriceCell(props: {
+@@ -44,14 +45,16 @@ export function CachedPriceCell(props: {
      priceRate = 1,
      usdExchangeRate = 1,
      showRechargePrice = false,
@@ -1952,19 +1954,36 @@ index 3226fa5e7..66f3fe158 100644
  
    const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
  
--  const model = useMemo(() => withBasePricing(props.model), [props.model])
-+  const model = useMemo(
-+    () => withBasePricing(getModelForGroup(props.model, selectedGroup)),
-+    [props.model, selectedGroup]
-+  )
+   const model = useMemo(
+-    () => withBasePricing(props.model, selectedGroup),
+-    [props.model, selectedGroup]
++    () => withBasePricing(getModelForGroup(props.model, selectedGroup), pickedGroup),
++    [props.model, selectedGroup, pickedGroup]
+   )
    const currency = useSystemConfigStore((state) => state.config.currency)
    const billingTime = useBillingTime(model.billing_expr)
-   const dynamicSummary = useMemo(
+@@ -63,7 +66,7 @@ export function CachedPriceCell(props: {
+         showRechargePrice,
+         priceRate,
+         usdExchangeRate,
+-        useProviderGroups: !selectedGroup || selectedGroup === FILTER_ALL,
++        useProviderGroups: !pickedGroup || pickedGroup === FILTER_ALL,
+         groupRatioMultiplier: getDynamicDisplayGroupRatio(model, selectedGroup),
+       }),
+     // Currency is read indirectly by the price formatter.
+@@ -74,6 +77,7 @@ export function CachedPriceCell(props: {
+       showRechargePrice,
+       priceRate,
+       usdExchangeRate,
++      pickedGroup,
+       selectedGroup,
+       billingTime,
+       currency,
 diff --git a/web/src/features/pricing/components/model-card.tsx b/web/src/features/pricing/components/model-card.tsx
-index 3325c489f..07d586794 100644
+index ba85b0f49..85993039f 100644
 --- a/web/src/features/pricing/components/model-card.tsx
 +++ b/web/src/features/pricing/components/model-card.tsx
-@@ -31,6 +31,7 @@ import { DEFAULT_TOKEN_UNIT } from '../constants'
+@@ -31,6 +31,7 @@ import { DEFAULT_TOKEN_UNIT, FILTER_ALL } from '../constants'
  import { useBillingTime } from '../hooks/use-billing-time'
  import {
    getCardExamplePrice,
@@ -1981,22 +2000,26 @@ index 3325c489f..07d586794 100644
  import { formatPrice, formatRequestPrice } from '../lib/price'
  import { taskPriceLabel, taskUsageUnitLabel } from '../lib/task-price-display'
  import type { PricingModel, PriceType, TokenUnit } from '../types'
-@@ -63,7 +64,12 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
+@@ -63,9 +64,15 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
    const usdExchangeRate = props.usdExchangeRate ?? 1
    const showRechargePrice = props.showRechargePrice ?? false
    // Prices summarise the model-level price when ordinary requests pay it.
--  const model = useMemo(() => withBasePricing(props.model), [props.model])
 +  // apifoo patch: the group actually priced (see getDisplayPricingGroup)
 +  const selectedGroup = getDisplayPricingGroup(props.model, props.selectedGroup)
-+  const model = useMemo(
-+    () => withBasePricing(getModelForGroup(props.model, selectedGroup)),
-+    [props.model, selectedGroup]
-+  )
+   const model = useMemo(
+-    () => withBasePricing(props.model, props.selectedGroup),
+-    [props.model, props.selectedGroup]
++    () =>
++      withBasePricing(
++        getModelForGroup(props.model, selectedGroup),
++        props.selectedGroup
++      ),
++    [props.model, selectedGroup, props.selectedGroup]
+   )
    const isTokenBased = isTokenBasedModel(model)
    const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
-   const tags = parseTags(props.model.tags)
-@@ -84,12 +90,12 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
-       usdExchangeRate,
+@@ -89,12 +96,13 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
+         !props.selectedGroup || props.selectedGroup === FILTER_ALL,
        groupRatioMultiplier: getDynamicDisplayGroupRatio(
          model,
 -        props.selectedGroup
@@ -2005,12 +2028,12 @@ index 3325c489f..07d586794 100644
      }),
      [
        model,
--      props.selectedGroup,
+       props.selectedGroup,
 +      selectedGroup,
        billingTime,
        tokenUnit,
        showRechargePrice,
-@@ -240,7 +246,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
+@@ -247,7 +255,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
              showRechargePrice,
              priceRate,
              usdExchangeRate,
@@ -2019,7 +2042,7 @@ index 3325c489f..07d586794 100644
            )}
            <span className='text-muted-foreground text-xs font-normal'>
              {' '}
-@@ -258,7 +264,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
+@@ -265,7 +273,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
              showRechargePrice,
              priceRate,
              usdExchangeRate,
@@ -2029,7 +2052,7 @@ index 3325c489f..07d586794 100644
            <span className='text-muted-foreground text-xs font-normal'>
              {' '}
 diff --git a/web/src/features/pricing/components/model-details.tsx b/web/src/features/pricing/components/model-details.tsx
-index e3351c023..bc9aeb3e6 100644
+index 11087e56d..476133e72 100644
 --- a/web/src/features/pricing/components/model-details.tsx
 +++ b/web/src/features/pricing/components/model-details.tsx
 @@ -81,6 +81,7 @@ import {
@@ -2040,7 +2063,7 @@ index e3351c023..bc9aeb3e6 100644
    withBasePricing,
    withOrdinaryPricing,
    withPluginPricing,
-@@ -1201,20 +1202,51 @@ function ProviderGroupPricingSection(
+@@ -1207,20 +1208,51 @@ function ProviderGroupPricingSection(
        groupRatioMultiplier: 1,
        usageSchema: props.model.billing_usage_schema,
      })
@@ -2102,7 +2125,7 @@ index e3351c023..bc9aeb3e6 100644
          ] as const
        })
      )
-@@ -1228,9 +1260,12 @@ function ProviderGroupPricingSection(
+@@ -1234,9 +1266,12 @@ function ProviderGroupPricingSection(
          <div className='space-y-3'>
            {availableGroups.map((group) => {
              const ratio = props.groupRatio[group] || 1
@@ -2118,7 +2141,7 @@ index e3351c023..bc9aeb3e6 100644
  
              return (
                <div key={group} className='overflow-hidden rounded-lg border'>
-@@ -1244,7 +1279,7 @@ function ProviderGroupPricingSection(
+@@ -1250,7 +1285,7 @@ function ProviderGroupPricingSection(
                    className='rounded-none border-0'
                    tableClassName='text-sm'
                    headerRowClassName='hover:bg-transparent'
@@ -2127,7 +2150,7 @@ index e3351c023..bc9aeb3e6 100644
                    getRowKey={(tier, tierIndex) =>
                      `${group}-${tier.label}-${tierIndex}`
                    }
-@@ -1270,7 +1305,7 @@ function ProviderGroupPricingSection(
+@@ -1276,7 +1311,7 @@ function ProviderGroupPricingSection(
                                      t
                                    ) ||
                                    t(
@@ -2136,7 +2159,7 @@ index e3351c023..bc9aeb3e6 100644
                                        ? 'Other cases'
                                        : 'All requests'
                                    )
-@@ -1283,7 +1318,7 @@ function ProviderGroupPricingSection(
+@@ -1289,7 +1324,7 @@ function ProviderGroupPricingSection(
                              },
                            },
                          ]),
@@ -2145,7 +2168,7 @@ index e3351c023..bc9aeb3e6 100644
                        const unitLabelKey =
                          getDynamicPriceUnitLabelKey(fieldEntry)
                        let unitLabel = taskUsageUnitLabel(
-@@ -1314,7 +1349,7 @@ function ProviderGroupPricingSection(
+@@ -1320,7 +1355,7 @@ function ProviderGroupPricingSection(
                          ),
                          className: `${thClass} text-right`,
                          cellClassName: 'py-2.5 text-right font-mono',
@@ -2155,11 +2178,11 @@ index e3351c023..bc9aeb3e6 100644
                              .get(tier)
                              ?.get(fieldEntry.field) ?? '-',
 diff --git a/web/src/features/pricing/components/model-price-cell.tsx b/web/src/features/pricing/components/model-price-cell.tsx
-index e7c2ca1ec..b659c2f9e 100644
+index d8053b999..91a821a07 100644
 --- a/web/src/features/pricing/components/model-price-cell.tsx
 +++ b/web/src/features/pricing/components/model-price-cell.tsx
 @@ -25,13 +25,14 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
- import { DEFAULT_TOKEN_UNIT } from '../constants'
+ import { DEFAULT_TOKEN_UNIT, FILTER_ALL } from '../constants'
  import { useBillingTime } from '../hooks/use-billing-time'
  import {
 +  getDisplayPricingGroup,
@@ -2172,27 +2195,31 @@ index e7c2ca1ec..b659c2f9e 100644
 -import { withBasePricing } from '../lib/plugin-pricing'
 +import { getModelForGroup, withBasePricing } from '../lib/plugin-pricing'
  import { formatPrice, formatRequestPrice } from '../lib/price'
- import { taskUsageUnitLabel } from '../lib/task-price-display'
+ import { taskPriceLabel, taskUsageUnitLabel } from '../lib/task-price-display'
  import type { PricingModel, TokenUnit } from '../types'
-@@ -50,7 +51,15 @@ export function ModelPriceCell(props: {
+@@ -50,9 +51,18 @@ export function ModelPriceCell(props: {
    showExpression?: boolean
  }) {
    const { t, i18n } = useTranslation()
--  const model = useMemo(() => withBasePricing(props.model), [props.model])
 +  // apifoo patch: the group actually priced (see getDisplayPricingGroup)
 +  const selectedGroup = getDisplayPricingGroup(
 +    props.model,
 +    props.options?.selectedGroup
 +  )
-+  const model = useMemo(
-+    () => withBasePricing(getModelForGroup(props.model, selectedGroup)),
-+    [props.model, selectedGroup]
-+  )
+   const model = useMemo(
+-    () => withBasePricing(props.model, props.options?.selectedGroup),
+-    [props.model, props.options?.selectedGroup]
++    () =>
++      withBasePricing(
++        getModelForGroup(props.model, selectedGroup),
++        props.options?.selectedGroup
++      ),
++    [props.model, selectedGroup, props.options?.selectedGroup]
+   )
    const currency = useSystemConfigStore((state) => state.config.currency)
    const currencyLabel =
-     currency.quotaDisplayType === 'TOKENS' ? 'USD' : getCurrencyLabel()
-@@ -69,7 +78,7 @@ export function ModelPriceCell(props: {
-         showCurrencySymbol: false,
+@@ -74,7 +84,7 @@ export function ModelPriceCell(props: {
+           !options.selectedGroup || options.selectedGroup === FILTER_ALL,
          groupRatioMultiplier: getDynamicDisplayGroupRatio(
            model,
 -          options.selectedGroup
@@ -2200,16 +2227,15 @@ index e7c2ca1ec..b659c2f9e 100644
          ),
        }),
      // Currency is read indirectly by the price formatter.
-@@ -80,7 +89,7 @@ export function ModelPriceCell(props: {
-       options.priceRate,
+@@ -86,6 +96,7 @@ export function ModelPriceCell(props: {
        options.usdExchangeRate,
        options.showRechargePrice,
--      options.selectedGroup,
+       options.selectedGroup,
 +      selectedGroup,
        billingTime,
        currency,
      ]
-@@ -196,7 +205,7 @@ export function ModelPriceCell(props: {
+@@ -210,7 +221,7 @@ export function ModelPriceCell(props: {
              options.showRechargePrice,
              options.priceRate,
              options.usdExchangeRate,
@@ -2218,7 +2244,7 @@ index e7c2ca1ec..b659c2f9e 100644
              false
            ),
          },
-@@ -209,7 +218,7 @@ export function ModelPriceCell(props: {
+@@ -223,7 +234,7 @@ export function ModelPriceCell(props: {
              options.showRechargePrice,
              options.priceRate,
              options.usdExchangeRate,
@@ -2227,7 +2253,7 @@ index e7c2ca1ec..b659c2f9e 100644
              false
            ),
          },
-@@ -223,7 +232,7 @@ export function ModelPriceCell(props: {
+@@ -237,7 +248,7 @@ export function ModelPriceCell(props: {
              options.showRechargePrice,
              options.priceRate,
              options.usdExchangeRate,
@@ -2237,7 +2263,7 @@ index e7c2ca1ec..b659c2f9e 100644
            ),
          },
 diff --git a/web/src/features/pricing/lib/dynamic-price.ts b/web/src/features/pricing/lib/dynamic-price.ts
-index 97d838f25..5b136f815 100644
+index 2dfe9b889..035a7f707 100644
 --- a/web/src/features/pricing/lib/dynamic-price.ts
 +++ b/web/src/features/pricing/lib/dynamic-price.ts
 @@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
@@ -2258,7 +2284,7 @@ index 97d838f25..5b136f815 100644
  import {
    evaluateTaskVisualConfig,
    getTaskNumberFields,
-@@ -188,6 +188,45 @@ export function getTaskPricingUnit(
+@@ -192,6 +192,45 @@ export function getTaskPricingUnit(
    return primaryField?.[1].unit ?? null
  }
  
@@ -2305,114 +2331,63 @@ index 97d838f25..5b136f815 100644
    model: PricingModel,
    selectedGroup?: string
 diff --git a/web/src/features/pricing/lib/filters.ts b/web/src/features/pricing/lib/filters.ts
-index ce9ae2033..5b36d1527 100644
+index 69c5393b9..fe0d817d3 100644
 --- a/web/src/features/pricing/lib/filters.ts
 +++ b/web/src/features/pricing/lib/filters.ts
-@@ -31,12 +31,14 @@ import { compileBillingExpression } from './billing-expression/parser'
+@@ -31,13 +31,15 @@ import { compileBillingExpression } from './billing-expression/parser'
  import { visitExpression } from './billing-expression/types'
  import {
    getCardExamplePrice,
 +  getDisplayPricingGroup,
 +  getDynamicDisplayGroupRatio,
    getDynamicPricingSummary,
+   hasProviderGroups,
    hasTaskUsageSchema,
    isUnconfiguredTaskUsageModel,
  } from './dynamic-price'
- import { isTokenBasedModel } from './model-helpers'
+-import { getDisplayGroupRatio, isTokenBasedModel } from './model-helpers'
 -import { withBasePricing } from './plugin-pricing'
++import { isTokenBasedModel } from './model-helpers'
 +import { getModelForGroup, withBasePricing } from './plugin-pricing'
  import { calculateTokenPrice } from './price'
  
  // ----------------------------------------------------------------------------
-@@ -162,32 +164,46 @@ const PRICE_SORTS: Partial<
-  */
- function getSortPrice(
-   listedModel: PricingModel,
--  kind: SortPriceKind
-+  kind: SortPriceKind,
-+  group?: string
+@@ -172,15 +174,24 @@ function getSortPrice(
+   kind: SortPriceKind,
+   selectedGroup?: string
  ): number | undefined {
--  const model = withBasePricing(listedModel)
+-  const model = withBasePricing(listedModel, selectedGroup)
 +  // apifoo patch: sort by the price the card shows — the expression of the group it is priced in times its group ratio
-+  const displayGroup = getDisplayPricingGroup(listedModel, group)
-+  const model = withBasePricing(getModelForGroup(listedModel, displayGroup))
-+  const groupRatio = getDynamicDisplayGroupRatio(model, displayGroup)
++  const displayGroup = getDisplayPricingGroup(listedModel, selectedGroup)
++  const model = withBasePricing(
++    getModelForGroup(listedModel, displayGroup),
++    selectedGroup
++  )
+   if (model.price_unavailable) return undefined
+   const allGroups = !selectedGroup || selectedGroup === FILTER_ALL
+   const useProviderGroups = allGroups && hasProviderGroups(model)
+-  // Provider summaries already include each provider's ratio. A selected
+-  // group has the same multiplier for all models, so keep its base ordering.
+-  const ratio =
+-    allGroups && !useProviderGroups ? getDisplayGroupRatio(model) : 1
+-  const options = { tokenUnit: 'M' as const, useProviderGroups }
++  // Provider summaries already include each provider's ratio.
++  const ratio = useProviderGroups
++    ? 1
++    : getDynamicDisplayGroupRatio(model, displayGroup)
++  const options = {
++    tokenUnit: 'M' as const,
++    useProviderGroups,
++    groupRatioMultiplier: ratio,
++  }
    if (kind === 'request') {
--    const example = getCardExamplePrice(model, { tokenUnit: 'M' })
--    if (example) return example.total
-+    const example = getCardExamplePrice(model, {
-+      tokenUnit: 'M',
-+      groupRatioMultiplier: groupRatio,
-+    })
-+    if (example) return example.total * groupRatio
-   }
--  const summary = getDynamicPricingSummary(model, { tokenUnit: 'M' })
-+  const summary = getDynamicPricingSummary(model, {
-+    tokenUnit: 'M',
-+    groupRatioMultiplier: groupRatio,
-+  })
-   if (kind === 'request') {
-     if (summary) {
--      return summary.entries.find(
-+      const value = summary.entries.find(
-         (entry) => entry.field === 'fixedPrice' || entry.field === 'modelPrice'
-       )?.value
-+      return value === undefined ? undefined : value * groupRatio
-     }
--    return isTokenBasedModel(model) ? undefined : model.model_price
-+    return isTokenBasedModel(model) || model.model_price === undefined
-+      ? undefined
-+      : model.model_price * groupRatio
-   }
-   if (summary) {
-     const field = kind === 'input' ? 'inputPrice' : 'outputPrice'
--    return summary.entries.find(
-+    const value = summary.entries.find(
-       (entry) => entry.field === field && entry.unit === 'token'
-     )?.value
-+    return value === undefined ? undefined : value * groupRatio
-   }
-   if (!isTokenBasedModel(model) || isUnconfiguredTaskUsageModel(model)) {
-     return undefined
-   }
--  return calculateTokenPrice(model, kind, 1)
-+  return calculateTokenPrice(model, kind, groupRatio)
- }
- 
- function compareModelNames(a: PricingModel, b: PricingModel): number {
-@@ -215,7 +231,8 @@ export function compareModelUsage(
- export function sortModels(
-   models: PricingModel[],
-   sortBy: string,
--  modelOrder?: ModelOrder
-+  modelOrder?: ModelOrder,
-+  group?: string // apifoo patch: the selected group, for per-group prices
- ): PricingModel[] {
-   const sorted = [...models]
- 
-@@ -223,7 +240,7 @@ export function sortModels(
-   if (priceSort) {
-     // Extracting the price parses the billing expression, so compute once
-     const price = new Map(
--      sorted.map((m) => [m, getSortPrice(m, priceSort.kind)])
-+      sorted.map((m) => [m, getSortPrice(m, priceSort.kind, group)])
-     )
-     // Models without this kind of price stay last in both directions
-     sorted.sort((a, b) => {
-@@ -280,7 +297,7 @@ export function filterAndSortModels(
-   result = filterByQuotaType(result, filters.quotaType)
-   result = filterByEndpointType(result, filters.endpointType)
-   result = filterByTag(result, filters.tag)
--  result = sortModels(result, filters.sortBy, filters.modelOrder)
-+  result = sortModels(result, filters.sortBy, filters.modelOrder, filters.group)
- 
-   return result
- }
+     const example = getCardExamplePrice(model, options)
+     if (example) return example.total * ratio
 diff --git a/web/src/features/pricing/lib/plugin-pricing.ts b/web/src/features/pricing/lib/plugin-pricing.ts
-index 90a621bda..82dd06d7d 100644
+index 3c580e67a..6c3d92610 100644
 --- a/web/src/features/pricing/lib/plugin-pricing.ts
 +++ b/web/src/features/pricing/lib/plugin-pricing.ts
-@@ -85,6 +85,7 @@ export function withPluginPricing(
+@@ -87,6 +87,7 @@ export function withPluginPricing(
      billing_usage_examples: variant.billing_usage_examples,
      billing_plugin_variants: undefined,
      ordinary_pricing: undefined,
@@ -2420,7 +2395,7 @@ index 90a621bda..82dd06d7d 100644
    }
  }
  
-@@ -99,6 +100,17 @@ export function withOrdinaryPricing(model: PricingModel): PricingModel {
+@@ -102,6 +103,17 @@ export function withOrdinaryPricing(model: PricingModel): PricingModel {
    }
  }
  
@@ -2437,12 +2412,12 @@ index 90a621bda..82dd06d7d 100644
 +
  // The price a model is summarised by: the model-level price when ordinary
  // requests still pay it, as most requests do; otherwise its plugin prices.
- export function withBasePricing(model: PricingModel): PricingModel {
+ export function withBasePricing(
 diff --git a/web/src/features/pricing/types.ts b/web/src/features/pricing/types.ts
-index fbb3f7164..a69b111c4 100644
+index ef877d96e..ec2abe955 100644
 --- a/web/src/features/pricing/types.ts
 +++ b/web/src/features/pricing/types.ts
-@@ -85,6 +85,8 @@ export type PricingModel = {
+@@ -90,6 +90,8 @@ export type PricingModel = {
    billing_mode?: string
    /** Raw expression describing dynamic / tiered billing */
    billing_expr?: string
